@@ -1215,7 +1215,12 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
 	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, failedToken)
 	if errRefresh != nil || refreshed == nil {
-		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
+		// The refresh error carries the token endpoint's body; log it sanitized.
+		reason := "no credential returned"
+		if errRefresh != nil {
+			reason = sanitizeRenewalMessage(errRefresh.Error())
+		}
+		log.Debugf("credential refresh before fallback failed for %s (%s): %s", auth.Provider, auth.ID, reason)
 		return auth, false
 	}
 	if failedToken != "" && authAccessTokenForRequest(ctx, refreshed, clientHeaders...) == failedToken && (refreshed.RejectedAccessToken == failedToken || refreshed.RejectedSIWCAccessToken == failedToken) {
@@ -1512,7 +1517,12 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			}
 		}
 	}
-	log.Debugf("refreshed %s, %s, %v", auth.Provider, auth.ID, err)
+	if err != nil {
+		// The refresh error carries the token endpoint's body; log it sanitized.
+		log.Debugf("refreshed %s, %s: %s", auth.Provider, auth.ID, sanitizeRenewalMessage(err.Error()))
+	} else {
+		log.Debugf("refreshed %s, %s: ok", auth.Provider, auth.ID)
+	}
 	if err != nil {
 		unauthorized := isUnauthorizedError(err)
 		invalidGrant := isInvalidGrantError(err)

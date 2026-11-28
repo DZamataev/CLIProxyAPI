@@ -156,7 +156,7 @@ func (e *AntigravityExecutor) refreshToken(ctx context.Context, auth *cliproxyau
 	auth.Metadata["expired"] = now.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339)
 	auth.Metadata["type"] = antigravityAuthType
 	if errProject := e.ensureAntigravityProjectID(ctx, auth, tokenResp.AccessToken); errProject != nil {
-		log.Warnf("antigravity executor: ensure project id failed: %v", errProject)
+		log.Warnf("antigravity executor: ensure project id failed for %s (%s): %s", auth.Provider, auth.ID, antigravityProjectDiscoveryLogReason(errProject))
 	}
 	e.queueAntigravityCreditsRefresh(ctx, auth, tokenResp.AccessToken, 0)
 	return auth, nil
@@ -386,6 +386,25 @@ func prepareAntigravityProjectIDError(cause error) statusErr {
 		base.transientTransport = true
 	}
 	return base
+}
+
+// antigravityProjectDiscoveryLogReason keeps project-discovery error text (which
+// carries the upstream response body) out of logs: status code or category only.
+func antigravityProjectDiscoveryLogReason(err error) string {
+	type statusCoder interface {
+		StatusCode() int
+	}
+	var sc statusCoder
+	if errors.As(err, &sc) && sc != nil && sc.StatusCode() > 0 {
+		return fmt.Sprintf("HTTP %d", sc.StatusCode())
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	}
+	return "error"
 }
 
 func metaStringValue(metadata map[string]any, key string) string {
