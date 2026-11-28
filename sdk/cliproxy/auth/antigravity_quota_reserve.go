@@ -186,6 +186,7 @@ func (m *Manager) antigravityQuotaSnapshotFor(ctx context.Context, authID string
 	authCtx, cancel := context.WithTimeout(ctx, antigravityQuotaRevalidateAuthTimeout)
 	defer cancel()
 	refreshed, waited := false, false
+	var waitStart time.Time
 	for {
 		now := time.Now()
 		m.mu.RLock()
@@ -197,12 +198,16 @@ func (m *Manager) antigravityQuotaSnapshotFor(ctx context.Context, authID string
 		identity := formatAuthIdentity(auth, "antigravity")
 		m.antigravityQuotaMu.Lock()
 		record := m.antigravityQuotaRecordLocked(auth)
-		if cached := record.summary; cached != nil && cached.identity == record.identity && (waited || now.Sub(cached.fetchedAt) < maxAge) {
+		// After waiting, only the result of the flight waited for counts (a failed flight
+		// leaves the previous summary, which must still pass the caller's maxAge).
+		if cached := record.summary; cached != nil && cached.identity == record.identity &&
+			((waited && !cached.fetchedAt.Before(waitStart)) || now.Sub(cached.fetchedAt) < maxAge) {
 			m.antigravityQuotaMu.Unlock()
 			m.mu.RUnlock()
 			return cached
 		}
 		if wait := record.inFlight; wait != nil && !waited {
+			waitStart = now
 			m.antigravityQuotaMu.Unlock()
 			m.mu.RUnlock()
 			select {

@@ -321,6 +321,59 @@ func TestAntigravityQuotaBudget_ConcurrentReserveAndRevalidatorShareOneCall(t *t
 	}
 }
 
+// A caller that waited for a flight which then failed must not get the previous summary
+// when it is older than that caller's maxAge (clean read R1-1).
+func TestAntigravityQuotaBudget_WaiterOfFailedFetchGetsNoStaleSummary(t *testing.T) {
+	release := make(chan struct{})
+	manager, _ := newAGQuotaTestManager(t, func(w http.ResponseWriter, _ *http.Request) {
+		<-release
+		http.Error(w, "nope", http.StatusInternalServerError)
+	})
+	const id = "ag-reserve-stale-waiter"
+	registerAGReserveAuth(t, manager, id, []string{"gemini-4-neon-xhigh"}, nil)
+
+	auth, _ := manager.GetByID(id)
+	manager.mu.RLock()
+	manager.antigravityQuotaMu.Lock()
+	record := manager.antigravityQuotaRecordLocked(manager.auths[id])
+	record.summary = &antigravityQuotaSnapshot{
+		identity:  antigravityQuotaIdentityOf(auth),
+		fetchedAt: time.Now().Add(-time.Hour),
+		buckets:   []antigravityQuotaBucketState{{bucketID: "gemini-5h", family: "gemini", fraction: 0.8}},
+	}
+	manager.antigravityQuotaMu.Unlock()
+	manager.mu.RUnlock()
+
+	results := make(chan *antigravityQuotaSnapshot, 2)
+	var wg sync.WaitGroup
+	for _, call := range []struct {
+		maxAge time.Duration
+		caller string
+	}{{0, "reserve"}, {antigravityQuotaFetchBudget, "revalidate"}} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- manager.antigravityQuotaSnapshotFor(context.Background(), id, call.maxAge, agReserveSettings, call.caller)
+		}()
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for agReserveRecord(manager, id).inFlight == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("no fetch started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // let the second caller find the flight
+	close(release)
+	wg.Wait()
+	close(results)
+	for snapshot := range results {
+		if snapshot != nil {
+			t.Fatalf("a caller got the hour-old summary after the fetch failed")
+		}
+	}
+}
+
 func TestAntigravityQuotaBudget_FailedFetchSpendsSlot(t *testing.T) {
 	manager, _ := newAGQuotaTestManager(t, func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "nope", http.StatusInternalServerError)
