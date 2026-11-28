@@ -71,6 +71,13 @@ func TestAntigravityProjectDiscoveryFailureLogsNoUpstreamBody(t *testing.T) {
 	if _, errRefresh := executor.Refresh(context.Background(), auth); errRefresh != nil {
 		t.Fatalf("refresh must succeed despite project discovery failure: %v", errRefresh)
 	}
+	// Refresh still kicks off an optional background credits refresh; let it finish
+	// before the test's transport and logger are restored.
+	if value, ok := antigravityCreditsHintRefreshByID.Load(authID); ok {
+		if state, _ := value.(*antigravityCreditsHintRefreshState); state != nil {
+			waitForAntigravityCreditsRefresh(t, state)
+		}
+	}
 	if pid, _ := auth.Metadata["project_id"].(string); pid != "" {
 		t.Fatalf("project_id = %q, want unset after discovery failure", pid)
 	}
