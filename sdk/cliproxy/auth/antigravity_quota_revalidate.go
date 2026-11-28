@@ -471,8 +471,10 @@ func (m *Manager) revalidateAntigravityAuthQuota(ctx context.Context, authID str
 		return
 	}
 	identity := formatAuthIdentity(current, "antigravity")
-	if (antigravityQuotaIdentity{registrationEpoch: fence.registrationEpoch, credentialVersion: fence.credentialVersion, projectID: fence.projectID}) != snapshot.identity {
-		log.Debugf("antigravity quota revalidate: %s: credential changed since the quota check, cooldowns kept", identity)
+	// Same identity rule as the summary cache (registration + project); the release itself
+	// still fences the credential version.
+	if (antigravityQuotaIdentity{registrationEpoch: fence.registrationEpoch, projectID: fence.projectID}) != snapshot.identity {
+		log.Debugf("antigravity quota revalidate: %s: registration or project changed since the quota check, cooldowns kept", identity)
 		return
 	}
 	families := antigravityQuotaFamilyMinimums(snapshot.buckets)

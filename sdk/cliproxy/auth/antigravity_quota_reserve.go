@@ -77,18 +77,19 @@ func antigravityQuotaReserveSettingsFromConfig(cfg *internalconfig.Config) (anti
 	return settings, strings.Join(warnings, "; ")
 }
 
-// antigravityQuotaIdentity is what a summary belongs to; a summary is stored and acted on
-// only while the auth still has the same identity.
+// antigravityQuotaIdentity is what a summary belongs to: the registration and the Google
+// project. A summary is stored and acted on only while the auth still has the same
+// identity. The credential version is deliberately not part of it: the hourly access-token
+// refresh is the same account and project, and must not erase the summary, burn rates or
+// served flag (nor strand a hold that needs a check to be lifted).
 type antigravityQuotaIdentity struct {
 	registrationEpoch uint64
-	credentialVersion uint64
 	projectID         string
 }
 
 func antigravityQuotaIdentityOf(auth *Auth) antigravityQuotaIdentity {
 	return antigravityQuotaIdentity{
 		registrationEpoch: auth.RegistrationEpoch,
-		credentialVersion: auth.CredentialVersion,
 		projectID:         antigravityQuotaProjectID(auth),
 	}
 }
@@ -103,6 +104,9 @@ type antigravityQuotaSnapshot struct {
 type antigravityReserveHold struct {
 	fence  modelQuotaFence
 	family string
+	// predicted: placed only by the burn-rate prediction, not yet confirmed by a summary at
+	// or below the reserve, so the auth is checked at its next due time even without traffic.
+	predicted bool
 }
 
 // antigravityQuotaRecord is the per-auth state shared by the reserve and the revalidator.
@@ -118,8 +122,9 @@ type antigravityQuotaRecord struct {
 	served     bool
 	servedMark int64 // Success+Failed when the last slot was taken
 	// holdExpired: a reserve hold of this auth has run out, so fresh data is needed even
-	// though the hold kept the auth from serving.
+	// though the hold kept the auth from serving. holdPredicted: a hold awaits confirmation.
 	holdExpired          bool
+	holdPredicted        bool
 	holds                map[string]antigravityReserveHold // ModelStates key → the hold as committed
 	heldFamilies         map[string]bool                   // families with a logged hold start
 	missingProjectWarned bool
@@ -128,9 +133,9 @@ type antigravityQuotaRecord struct {
 func authServedCount(auth *Auth) int64 { return auth.Success + auth.Failed }
 
 // antigravityQuotaRecordLocked returns the record for auth, creating it or dropping the
-// previous credential's data when the identity changed. The call budget (lastFetchAt) and
-// the holds survive: the budget is per account and a hold is owned by its fence, not by
-// the token. Caller holds m.mu (read or write) and m.antigravityQuotaMu.
+// previous registration's or project's data when the identity changed. The call budget
+// (lastFetchAt) and the holds survive: the budget is per account and a hold is owned by
+// its fence. Caller holds m.mu (read or write) and m.antigravityQuotaMu.
 func (m *Manager) antigravityQuotaRecordLocked(auth *Auth) *antigravityQuotaRecord {
 	if m.antigravityQuotaRecords == nil {
 		m.antigravityQuotaRecords = make(map[string]*antigravityQuotaRecord)
@@ -256,6 +261,10 @@ func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, ident
 	record.inFlight = nil
 	close(done)
 	stored := false
+	if errFetch != nil {
+		// A failed fetch spends the slot and waits a full interval, never just the floor.
+		record.nextDueAt = record.lastFetchAt.Add(antigravityQuotaCheckInterval(reserve))
+	}
 	live := m.auths[authID]
 	if errFetch == nil && live != nil && m.antigravityQuotaRecords[authID] == record && antigravityQuotaIdentityOf(live) == fetchIdentity && record.identity == fetchIdentity {
 		record.rates = antigravityQuotaBurnRates(record.summary, fetched)
@@ -273,7 +282,7 @@ func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, ident
 		return nil
 	}
 	if !stored {
-		log.Debugf("antigravity quota %s: %s: credential changed during the quota check, result dropped", caller, identity)
+		log.Debugf("antigravity quota %s: %s: registration or project changed during the quota check, result dropped", caller, identity)
 		return nil
 	}
 	return fetched
@@ -309,11 +318,7 @@ func antigravityQuotaBurnRates(previous, current *antigravityQuotaSnapshot) map[
 // predicted time until the fastest-burning bucket reaches the reserve, clamped to
 // [fetch budget, reserve interval]; without a rate, the interval.
 func antigravityQuotaNextCheckDelay(snapshot *antigravityQuotaSnapshot, rates map[string]float64, reserve antigravityQuotaReserveSettings) time.Duration {
-	interval := reserve.interval
-	if interval < antigravityQuotaFetchBudget {
-		interval = antigravityQuotaFetchBudget
-	}
-	delay := interval
+	delay := antigravityQuotaCheckInterval(reserve)
 	for _, bucket := range snapshot.buckets {
 		rate := rates[bucket.bucketID]
 		if bucket.disabled || rate <= 0 || bucket.fraction <= reserve.reserve {
@@ -327,6 +332,14 @@ func antigravityQuotaNextCheckDelay(snapshot *antigravityQuotaSnapshot, rates ma
 		delay = antigravityQuotaFetchBudget
 	}
 	return delay
+}
+
+// antigravityQuotaCheckInterval is quota-reserve-interval, never below the fetch budget.
+func antigravityQuotaCheckInterval(reserve antigravityQuotaReserveSettings) time.Duration {
+	if reserve.interval < antigravityQuotaFetchBudget {
+		return antigravityQuotaFetchBudget
+	}
+	return reserve.interval
 }
 
 // antigravityReserveFamily is the reserve decision for one family at a given time.
@@ -558,6 +571,8 @@ func (m *Manager) applyAntigravityReserve(ctx context.Context, authID string, re
 			if hold, own := record.holds[key]; own && hold.fence.equal(modelQuotaFenceOf(state)) {
 				held = true
 				if state.NextRetryAfter.Equal(decision.deadline) {
+					hold.predicted = decision.predicted // a summary may now confirm it
+					record.holds[key] = hold
 					continue
 				}
 			} else if !antigravityReserveHoldable(auth, state, now) {
@@ -571,7 +586,7 @@ func (m *Manager) applyAntigravityReserve(ctx context.Context, authID string, re
 				auth.ModelStates[key] = state
 			}
 			m.writeAntigravityReserveHold(state, family, decision.left, decision.deadline, now)
-			record.holds[key] = antigravityReserveHold{fence: modelQuotaFenceOf(state), family: family}
+			record.holds[key] = antigravityReserveHold{fence: modelQuotaFenceOf(state), family: family, predicted: decision.predicted}
 			held = true
 			changed = true
 		}
@@ -640,10 +655,17 @@ func (m *Manager) refreshAntigravityReserveRecords(now time.Time) []string {
 		if authServedCount(auth) > record.servedMark {
 			record.served = true
 		}
-		record.holdExpired = false
+		record.holdExpired, record.holdPredicted = false, false
 		for key, hold := range record.holds {
-			if state := auth.ModelStates[key]; state != nil && hold.fence.equal(modelQuotaFenceOf(state)) && !state.NextRetryAfter.After(now) {
+			state := auth.ModelStates[key]
+			if state == nil || !hold.fence.equal(modelQuotaFenceOf(state)) {
+				continue
+			}
+			if !state.NextRetryAfter.After(now) {
 				record.holdExpired = true
+			}
+			if hold.predicted {
+				record.holdPredicted = true
 			}
 		}
 	}
@@ -661,8 +683,9 @@ func (m *Manager) refreshAntigravityReserveRecords(now time.Time) []string {
 }
 
 // antigravityReserveDue reports whether the reserve should check authID now: its slot is
-// free, its next check is due and it served traffic since the last check (or a hold of it
-// ran out, which kept it from serving).
+// free, its next check is due and it served traffic since the last check, or a hold of it
+// ran out or is only predicted (a hold keeps the auth from serving, so traffic cannot be
+// the trigger). A confirmed hold needs no check before its deadline.
 func (m *Manager) antigravityReserveDue(authID string, now time.Time) bool {
 	m.antigravityQuotaMu.Lock()
 	defer m.antigravityQuotaMu.Unlock()
@@ -676,7 +699,7 @@ func (m *Manager) antigravityReserveDue(authID string, now time.Time) bool {
 	if now.Before(record.nextDueAt) {
 		return false
 	}
-	return record.served || record.holdExpired
+	return record.served || record.holdExpired || record.holdPredicted
 }
 
 // antigravityReserveHeldAuths lists the auths with a reserve hold record.

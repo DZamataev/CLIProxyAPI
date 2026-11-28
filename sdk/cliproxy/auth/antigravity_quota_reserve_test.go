@@ -365,7 +365,21 @@ func TestAntigravityQuotaReserve_IdleAuthNotPolledAndStartSpread(t *testing.T) {
 	}
 }
 
-func TestAntigravityQuotaRecord_CredentialChangeResetsData(t *testing.T) {
+// agRotateToken commits a new access token, as the hourly refresh does (CredentialVersion+1).
+func agRotateToken(t *testing.T, manager *Manager, id, token string) {
+	t.Helper()
+	before, _ := manager.GetByID(id)
+	current, _ := manager.GetByID(id)
+	current.Metadata["access_token"] = token
+	if _, errUpdate := manager.Update(context.Background(), current); errUpdate != nil {
+		t.Fatalf("update: %v", errUpdate)
+	}
+	if after, _ := manager.GetByID(id); after.CredentialVersion == before.CredentialVersion {
+		t.Fatalf("token rotation did not bump CredentialVersion")
+	}
+}
+
+func TestAntigravityQuotaRecord_TokenRefreshKeepsDataProjectChangeDrops(t *testing.T) {
 	reset := time.Now().Add(time.Hour)
 	manager, _, _ := newAGReserveManager(t, agSummary(agBucket("gemini-5h", 0.5, reset)))
 	const id = "ag-reserve-identity"
@@ -373,20 +387,185 @@ func TestAntigravityQuotaRecord_CredentialChangeResetsData(t *testing.T) {
 	if manager.antigravityQuotaSnapshotFor(context.Background(), id, 0, agReserveSettings, "reserve") == nil {
 		t.Fatalf("no summary")
 	}
+	manager.antigravityQuotaMu.Lock()
+	manager.antigravityQuotaRecords[id].rates = map[string]float64{"gemini-5h": 0.001}
+	manager.antigravityQuotaRecords[id].served = true
+	manager.antigravityQuotaMu.Unlock()
 	before := agReserveRecord(manager, id)
 
+	agRotateToken(t, manager, id, "tok-rotated")
+	manager.refreshAntigravityReserveRecords(time.Now())
+	kept := agReserveRecord(manager, id)
+	if kept.summary != before.summary || kept.rates["gemini-5h"] != 0.001 || !kept.served {
+		t.Fatalf("token refresh erased the record: summary %v rates %v served %v", kept.summary, kept.rates, kept.served)
+	}
+
 	current, _ := manager.GetByID(id)
-	current.Metadata["access_token"] = "tok-rotated"
+	current.Metadata["project_id"] = "p2"
 	if _, errUpdate := manager.Update(context.Background(), current); errUpdate != nil {
 		t.Fatalf("update: %v", errUpdate)
 	}
 	manager.refreshAntigravityReserveRecords(time.Now())
-	after := agReserveRecord(manager, id)
-	if after.summary != nil || after.rates != nil || after.identity == before.identity {
-		t.Fatalf("record kept the old credential's data: summary %v identity %+v", after.summary, after.identity)
+	dropped := agReserveRecord(manager, id)
+	if dropped.summary != nil || dropped.rates != nil || dropped.served {
+		t.Fatalf("project change kept the old project's data: summary %v rates %v served %v", dropped.summary, dropped.rates, dropped.served)
 	}
-	if !after.lastFetchAt.Equal(before.lastFetchAt) {
-		t.Fatalf("call budget reset by the credential change")
+	if !dropped.lastFetchAt.Equal(before.lastFetchAt) {
+		t.Fatalf("call budget reset by the identity change")
+	}
+}
+
+func TestAntigravityQuotaReserve_RatesSurviveTokenRefreshSoPredictiveHoldFires(t *testing.T) {
+	reset := time.Now().Add(3 * time.Hour)
+	previousBudget := antigravityQuotaFetchBudget
+	antigravityQuotaFetchBudget = 0
+	t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
+	manager, exec, server := newAGReserveManager(t, agSummary(agBucket("gemini-5h", 0.30, reset)))
+	const id, key = "ag-reserve-rate-refresh", "gemini-4-neon-xhigh"
+	registerAGReserveAuth(t, manager, id, []string{key}, nil)
+	if manager.antigravityQuotaSnapshotFor(context.Background(), id, 0, agReserveSettings, "reserve") == nil {
+		t.Fatalf("first summary missing")
+	}
+	manager.antigravityQuotaMu.Lock()
+	manager.antigravityQuotaRecords[id].summary.fetchedAt = time.Now().Add(-10 * time.Minute)
+	manager.antigravityQuotaMu.Unlock()
+
+	agRotateToken(t, manager, id, "tok-rotated") // the hourly refresh between two checks
+	server.body.Store(agSummary(agBucket("gemini-5h", 0.10, reset)))
+	if manager.antigravityQuotaSnapshotFor(context.Background(), id, 0, agReserveSettings, "reserve") == nil {
+		t.Fatalf("second summary missing")
+	}
+	if got := exec.authHeaders[len(exec.authHeaders)-1]; got != "Bearer tok-rotated" {
+		t.Fatalf("second check used %q, want the rotated token", got)
+	}
+	record := agReserveRecord(manager, id)
+	if rate := record.rates["gemini-5h"]; rate <= 0 {
+		t.Fatalf("burn rate lost across the token refresh: %v", record.rates)
+	}
+	// 0.10 left burning 0.20 per 10 min: the reserve (0.02) is reached after 4 minutes.
+	manager.antigravityQuotaMu.Lock()
+	manager.antigravityQuotaRecords[id].summary.fetchedAt = time.Now().Add(-5 * time.Minute)
+	manager.antigravityQuotaRecords[id].served = true
+	manager.antigravityQuotaMu.Unlock()
+	manager.applyAntigravityReserve(context.Background(), id, agReserveSettings.reserve, false)
+	if !agReserveHeld(t, manager, id, key) {
+		t.Fatalf("no predictive hold although the rate survived the refresh")
+	}
+}
+
+func TestAntigravityQuotaReserve_HeldAccountCheckedAfterTokenRefreshAndLifted(t *testing.T) {
+	reset := time.Now().Add(48 * time.Hour) // a weekly bucket: waiting for the deadline would block for days
+	previousBudget := antigravityQuotaFetchBudget
+	antigravityQuotaFetchBudget = 0
+	t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
+	manager, exec, server := newAGReserveManager(t, agSummary(agBucket("gemini-weekly", 0.01, reset), agBucket("3p-weekly", 0.8, reset)))
+	const id, key = "ag-reserve-held-refresh", "gemini-4-neon-xhigh"
+	registerAGReserveAuth(t, manager, id, []string{key, "claude-sonnet-4-6"}, nil)
+	agReserveMakeDue(manager, id)
+	manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+	if !agReserveHeld(t, manager, id, key) {
+		t.Fatalf("no hold")
+	}
+	// The account keeps serving its other family, then its token is refreshed.
+	manager.MarkResult(context.Background(), Result{AuthID: id, Provider: "antigravity", Model: "claude-sonnet-4-6", Success: true})
+	agRotateToken(t, manager, id, "tok-rotated")
+	server.body.Store(agSummary(agBucket("gemini-weekly", 0.6, reset), agBucket("3p-weekly", 0.8, reset)))
+	manager.antigravityQuotaMu.Lock()
+	manager.antigravityQuotaRecords[id].nextDueAt = time.Time{}
+	manager.antigravityQuotaMu.Unlock()
+	calls := exec.callCount()
+	manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+	if exec.callCount() != calls+1 {
+		t.Fatalf("held account not checked after the token refresh")
+	}
+	if agReserveHeld(t, manager, id, key) {
+		t.Fatalf("hold not lifted after the summary recovered")
+	}
+}
+
+func TestAntigravityQuotaReserve_PredictiveHoldOnIdleAccountIsRechecked(t *testing.T) {
+	reset := time.Now().Add(3 * time.Hour)
+	previousBudget := antigravityQuotaFetchBudget
+	antigravityQuotaFetchBudget = 0
+	t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
+
+	place := func(t *testing.T, fraction float64, predicted bool) (*Manager, *agQuotaTestExecutor, *agReserveServer) {
+		manager, exec, server := newAGReserveManager(t, agSummary(agBucket("gemini-5h", fraction, reset)))
+		const id = "ag-reserve-idle-predict"
+		registerAGReserveAuth(t, manager, id, []string{"gemini-4-neon-xhigh"}, nil)
+		if manager.antigravityQuotaSnapshotFor(context.Background(), id, 0, agReserveSettings, "reserve") == nil {
+			t.Fatalf("no summary")
+		}
+		manager.antigravityQuotaMu.Lock()
+		record := manager.antigravityQuotaRecords[id]
+		if predicted {
+			record.summary.fetchedAt = time.Now().Add(-5 * time.Minute)
+			record.rates = map[string]float64{"gemini-5h": 0.02 / 60}
+			record.served = true
+		}
+		manager.antigravityQuotaMu.Unlock()
+		manager.applyAntigravityReserve(context.Background(), id, agReserveSettings.reserve, false)
+		if !agReserveHeld(t, manager, id, "gemini-4-neon-xhigh") {
+			t.Fatalf("no hold")
+		}
+		// From here on the account is idle (the hold keeps it from serving) and its check is due.
+		manager.antigravityQuotaMu.Lock()
+		record.served = false
+		record.servedMark = authServedCount(manager.auths[id])
+		record.nextDueAt = time.Time{}
+		manager.antigravityQuotaMu.Unlock()
+		return manager, exec, server
+	}
+
+	t.Run("predictive hold is checked and lifted", func(t *testing.T) {
+		manager, exec, server := place(t, 0.10, true)
+		server.body.Store(agSummary(agBucket("gemini-5h", 0.08, reset)))
+		calls := exec.callCount()
+		manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+		if exec.callCount() != calls+1 {
+			t.Fatalf("idle account with a predictive hold not checked at its due time")
+		}
+		if agReserveHeld(t, manager, "ag-reserve-idle-predict", "gemini-4-neon-xhigh") {
+			t.Fatalf("predictive hold not lifted by a summary above the reserve")
+		}
+	})
+	t.Run("predictive hold confirmed by a summary stops traffic-less checks", func(t *testing.T) {
+		manager, exec, server := place(t, 0.10, true)
+		server.body.Store(agSummary(agBucket("gemini-5h", 0.01, reset)))
+		manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+		if !agReserveHeld(t, manager, "ag-reserve-idle-predict", "gemini-4-neon-xhigh") {
+			t.Fatalf("confirmed hold lifted")
+		}
+		manager.antigravityQuotaMu.Lock()
+		manager.antigravityQuotaRecords["ag-reserve-idle-predict"].nextDueAt = time.Time{}
+		manager.antigravityQuotaMu.Unlock()
+		calls := exec.callCount()
+		manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+		if exec.callCount() != calls {
+			t.Fatalf("confirmed hold on an idle account checked again before its deadline")
+		}
+	})
+	t.Run("confirmed hold on an idle account is not checked", func(t *testing.T) {
+		manager, exec, _ := place(t, 0.01, false)
+		calls := exec.callCount()
+		manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+		if exec.callCount() != calls {
+			t.Fatalf("confirmed hold on an idle account checked before its deadline")
+		}
+	})
+}
+
+func TestAntigravityQuotaBudget_FailedFetchWaitsFullInterval(t *testing.T) {
+	manager, _ := newAGQuotaTestManager(t, func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "nope", http.StatusInternalServerError)
+	})
+	const id = "ag-reserve-failed-interval"
+	registerAGReserveAuth(t, manager, id, []string{"gemini-4-neon-xhigh"}, nil)
+	settings := antigravityQuotaReserveSettings{reserve: 0.02, interval: 45 * time.Minute}
+	manager.antigravityQuotaSnapshotFor(context.Background(), id, 0, settings, "reserve")
+	record := agReserveRecord(manager, id)
+	if want := record.lastFetchAt.Add(45 * time.Minute); !record.nextDueAt.Equal(want) {
+		t.Fatalf("next check after a failed fetch at +%s, want +45m", record.nextDueAt.Sub(record.lastFetchAt))
 	}
 }
 
