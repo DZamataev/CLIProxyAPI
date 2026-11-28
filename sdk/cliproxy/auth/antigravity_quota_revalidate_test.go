@@ -615,7 +615,7 @@ func TestReleaseModelQuotaCooldowns_FenceAborts(t *testing.T) {
 			if !ok {
 				t.Fatalf("fence not taken")
 			}
-			if _, errFetch := manager.fetchAntigravityQuotaFamilies(context.Background(), snapshot, fence.projectID); errFetch != nil {
+			if _, errFetch := manager.fetchAntigravityQuotaBuckets(context.Background(), snapshot, fence.projectID); errFetch != nil {
 				t.Fatalf("fetch: %v", errFetch)
 			}
 			released, errRelease := manager.releaseModelQuotaCooldowns(context.Background(), id, fence, []string{key})
@@ -787,7 +787,11 @@ func TestAntigravityQuotaRevalidateLoop_HotReloadAndStop(t *testing.T) {
 		hits.Add(1)
 		_, _ = io.WriteString(w, `{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0}]}`)
 	})
-	// Quota stays exhausted, so the cooldown is kept and every due pass probes again.
+	// Quota stays exhausted, so the cooldown is kept and every due pass probes again; the
+	// per-auth call budget is lifted so each pass may call.
+	previousBudget := antigravityQuotaFetchBudget
+	antigravityQuotaFetchBudget = 0
+	t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
 	registerAGQuotaAuth(t, manager, agQuotaAuth("ag-quota-loop", map[string]*ModelState{"gemini-4-neon-xhigh": agQuotaCooldown(time.Hour)}))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -890,8 +894,8 @@ func TestAntigravityQuotaRevalidate_WarningsNeverLogUpstreamBodies(t *testing.T)
 			for _, entry := range hook.AllEntries() {
 				line, _ := entry.String()
 				// Only the revalidator's own lines are checked: the shared refresh path in
-				// conductor_refresh.go logs the token endpoint body itself (pre-existing,
-				// sanitized at warn level, raw at debug level) for every failed refresh.
+				// conductor_refresh.go logs every failed refresh itself, through
+				// sanitizeRenewalMessage (secrets redacted, the rest of the body kept).
 				ours := strings.Contains(entry.Message, "antigravity quota revalidate")
 				if ours && (strings.Contains(line, marker) || strings.Contains(line, "invalid_grant")) {
 					t.Fatalf("upstream body logged: %s", line)

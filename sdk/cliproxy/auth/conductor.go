@@ -257,6 +257,10 @@ type Manager struct {
 	// antigravityQuotaRevalidateMu keeps Antigravity quota revalidation passes from
 	// overlapping, also across StartAutoRefresh restarts (fork-only).
 	antigravityQuotaRevalidateMu sync.Mutex
+	// antigravityQuotaMu guards antigravityQuotaRecords, the per-auth quota summary cache,
+	// call budget and reserve holds (fork-only). Innermost lock: after lockAuthMutation and m.mu.
+	antigravityQuotaMu      sync.Mutex
+	antigravityQuotaRecords map[string]*antigravityQuotaRecord
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
 	refreshJobs map[string]*authRefreshJob
 

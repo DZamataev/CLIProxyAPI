@@ -1290,6 +1290,11 @@ oauth:
                                           # and release those whose quota family still has quota left (default "0" = disabled, e.g. "15m"; checked once a minute)
       # quota-revalidate-min-cooldown: "10m" # optional: only re-check cooldowns with at least this much left (default 10m)
       # quota-revalidate-min-left: 0.02     # optional: release when the family's remaining fraction is above this (default 0.02)
+      # quota-reserve: 0                  # optional: stop using a quota family (gemini/argon/carbon/3p) of an account once
+                                          # Google reports this fraction or less left (e.g. 0.02), until the bucket resets; other
+                                          # accounts take over, and clients get 429 when every account is held (default 0 = off).
+                                          # Quota is checked rarely: at most once per 15 min per account, only after it served traffic.
+      # quota-reserve-interval: "30m"     # optional: longest gap between quota checks of a busy account (default 30m, minimum 15m)
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 

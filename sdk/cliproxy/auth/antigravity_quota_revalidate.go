@@ -15,7 +15,6 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -46,6 +45,9 @@ type antigravityQuotaRevalidateSettings struct {
 	interval    time.Duration
 	minCooldown time.Duration
 	minLeft     float64
+	// reserve carries antigravity.quota-reserve*: a cooldown is released only above
+	// max(minLeft, reserve.reserve), so the revalidator never undoes what the reserve would hold.
+	reserve antigravityQuotaReserveSettings
 }
 
 // antigravityQuotaRevalidateSettingsFromConfig resolves the antigravity.quota-revalidate-*
@@ -126,7 +128,9 @@ func antigravityQuotaBucketFamily(bucketID string) string {
 
 type antigravityQuotaBucket struct {
 	BucketID          string   `json:"bucketId"`
+	Window            string   `json:"window"`
 	RemainingFraction *float64 `json:"remainingFraction"`
+	ResetTime         string   `json:"resetTime"`
 	Disabled          bool     `json:"disabled"`
 }
 
@@ -137,34 +141,94 @@ type antigravityQuotaSummary struct {
 	Buckets []antigravityQuotaBucket `json:"buckets"`
 }
 
-// antigravityQuotaFamilies returns, per family, the minimum remaining fraction over its
-// non-disabled buckets (a missing remainingFraction counts as 0).
-func antigravityQuotaFamilies(body []byte) (map[string]float64, error) {
+// antigravityQuotaBucketState is one bucket of a summary as cached for the reserve and the
+// revalidator; resetTime is zero when missing or unparseable.
+type antigravityQuotaBucketState struct {
+	bucketID  string
+	family    string
+	window    string
+	fraction  float64
+	resetTime time.Time
+	disabled  bool
+}
+
+// parseAntigravityQuotaBuckets decodes groups[].buckets and top-level buckets; a missing
+// remainingFraction counts as 0.
+func parseAntigravityQuotaBuckets(body []byte) ([]antigravityQuotaBucketState, error) {
 	var summary antigravityQuotaSummary
 	if errUnmarshal := json.Unmarshal(body, &summary); errUnmarshal != nil {
 		return nil, fmt.Errorf("%w: %w", errAntigravityQuotaDecode, errUnmarshal)
 	}
-	families := make(map[string]float64)
-	add := func(buckets []antigravityQuotaBucket) {
-		for _, bucket := range buckets {
-			if bucket.Disabled {
-				continue
+	var buckets []antigravityQuotaBucketState
+	add := func(raw []antigravityQuotaBucket) {
+		for _, bucket := range raw {
+			state := antigravityQuotaBucketState{
+				bucketID: strings.TrimSpace(bucket.BucketID),
+				family:   antigravityQuotaBucketFamily(bucket.BucketID),
+				window:   strings.TrimSpace(bucket.Window),
+				disabled: bucket.Disabled,
 			}
-			left := 0.0
 			if bucket.RemainingFraction != nil {
-				left = *bucket.RemainingFraction
+				state.fraction = *bucket.RemainingFraction
 			}
-			family := antigravityQuotaBucketFamily(bucket.BucketID)
-			if current, ok := families[family]; !ok || left < current {
-				families[family] = left
+			if resetTime, errParse := time.Parse(time.RFC3339, strings.TrimSpace(bucket.ResetTime)); errParse == nil {
+				state.resetTime = resetTime
 			}
+			buckets = append(buckets, state)
 		}
 	}
 	for _, group := range summary.Groups {
 		add(group.Buckets)
 	}
 	add(summary.Buckets)
-	return families, nil
+	return buckets, nil
+}
+
+// antigravityQuotaFamilyMinimums returns, per family, the minimum remaining fraction over
+// its non-disabled buckets; a family without one is absent.
+func antigravityQuotaFamilyMinimums(buckets []antigravityQuotaBucketState) map[string]float64 {
+	families := make(map[string]float64)
+	for _, bucket := range buckets {
+		if bucket.disabled {
+			continue
+		}
+		if current, ok := families[bucket.family]; !ok || bucket.fraction < current {
+			families[bucket.family] = bucket.fraction
+		}
+	}
+	return families
+}
+
+// antigravityQuotaFamilies parses a summary body into family minimums.
+func antigravityQuotaFamilies(body []byte) (map[string]float64, error) {
+	buckets, errParse := parseAntigravityQuotaBuckets(body)
+	if errParse != nil {
+		return nil, errParse
+	}
+	return antigravityQuotaFamilyMinimums(buckets), nil
+}
+
+// antigravityQuotaAuthUnblocked reports whether auth has no active auth-level block:
+// not disabled or unauthorized, no credential quota, force, quota-force, credential retry
+// or non-quota layer.
+func antigravityQuotaAuthUnblocked(auth *Auth, now time.Time) bool {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
+		return false
+	}
+	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+		return false
+	}
+	return !effectiveAuthForceUntil(auth).After(now) && !auth.quotaForceCooldownUntil.After(now) &&
+		!auth.credentialRetryAfter.After(now) && !auth.nonQuotaCooldownUntil.After(now)
+}
+
+// antigravityQuotaModelLayersClear reports whether state has no shadow, propagation, force,
+// quota-force or non-quota layer.
+func antigravityQuotaModelLayersClear(state *ModelState, now time.Time) bool {
+	if state.credentialQuotaShadow != nil || state.credentialQuotaPropagated {
+		return false
+	}
+	return !effectiveModelForceUntil(state).After(now) && !state.quotaForceCooldownUntil.After(now) && !state.nonQuotaCooldownUntil.After(now)
 }
 
 // releasableModelQuotaCooldown reports whether state's only active block is its own plain
@@ -172,26 +236,13 @@ func antigravityQuotaFamilies(body []byte) (map[string]float64, error) {
 // model or the credential (force, quota-force, non-quota, credential retry, credential
 // quota, shadow/propagation, disabled, unauthorized) keeps the state as is.
 func releasableModelQuotaCooldown(auth *Auth, state *ModelState, now time.Time) (time.Time, bool) {
-	if auth == nil || state == nil {
-		return time.Time{}, false
-	}
-	if auth.Disabled || auth.Status == StatusDisabled || hasUnauthorizedAuthFailure(auth) {
-		return time.Time{}, false
-	}
-	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
-		return time.Time{}, false
-	}
-	if effectiveAuthForceUntil(auth).After(now) || auth.quotaForceCooldownUntil.After(now) ||
-		auth.credentialRetryAfter.After(now) || auth.nonQuotaCooldownUntil.After(now) {
+	if state == nil || !antigravityQuotaAuthUnblocked(auth, now) {
 		return time.Time{}, false
 	}
 	if state.Status == StatusDisabled || !state.Quota.Exceeded || strings.TrimSpace(state.Quota.Reason) != "quota" {
 		return time.Time{}, false
 	}
-	if state.credentialQuotaShadow != nil || state.credentialQuotaPropagated {
-		return time.Time{}, false
-	}
-	if effectiveModelForceUntil(state).After(now) || state.quotaForceCooldownUntil.After(now) || state.nonQuotaCooldownUntil.After(now) {
+	if !antigravityQuotaModelLayersClear(state, now) {
 		return time.Time{}, false
 	}
 	if state.LastError != nil && (state.LastError.HTTPStatus != http.StatusTooManyRequests || state.LastError.Code == ErrorCodeForceCooldown) {
@@ -275,7 +326,7 @@ func (m *Manager) quotaReleaseFenceFor(authID string, now time.Time, minCooldown
 			continue
 		}
 		deadline, ok := releasableModelQuotaCooldown(auth, state, now)
-		if !ok || deadline.Sub(now) < minCooldown {
+		if !ok || deadline.Sub(now) < minCooldown || m.antigravityReserveOwnsLocked(authID, key, state) {
 			continue
 		}
 		fence.models[key] = modelQuotaFenceOf(state)
@@ -321,7 +372,7 @@ func (m *Manager) releaseModelQuotaCooldowns(ctx context.Context, authID string,
 		if !okFence || state == nil || !modelQuotaFenceOf(state).equal(want) {
 			continue
 		}
-		if _, ok := releasableModelQuotaCooldown(auth, state, now); !ok {
+		if _, ok := releasableModelQuotaCooldown(auth, state, now); !ok || m.antigravityReserveOwnsLocked(authID, key, state) {
 			continue
 		}
 		// Safe: the predicate proved every layer besides the plain quota cooldown is inactive.
@@ -332,7 +383,6 @@ func (m *Manager) releaseModelQuotaCooldowns(ctx context.Context, authID string,
 		m.mu.Unlock()
 		return nil, nil
 	}
-
 	updateAggregatedAvailability(auth, now)
 	if !auth.Disabled && auth.Status != StatusDisabled && !hasUnauthorizedAuthFailure(auth) &&
 		!hasModelError(auth, now) && !effectiveAuthForceUntil(auth).After(now) {
@@ -340,42 +390,14 @@ func (m *Manager) releaseModelQuotaCooldowns(ctx context.Context, authID string,
 		auth.StatusMessage = ""
 		auth.Status = StatusActive
 	}
-	auth.Generation++
-	auth.UpdatedAt = now
-	snapshot := auth.Clone()
-	cooldownStateChanged := false
-	if trackCooldownState {
-		cooldownStateChanged = !cooldownStateRecordsEqual(cooldownRecordsBefore, m.cooldownStateRecordsForAuthLocked(auth, now))
-	}
-	errPersist := m.persistLocked(ctx, auth)
-	m.mu.Unlock()
-	releaseMutation()
-
-	// Known window, same as ResetQuota: a RestoreCooldownStates (config reload with
-	// save-cooldown-status on) between the unlock above and this save can bring the
-	// released record back; the next revalidation pass releases it again.
-	if cooldownStateChanged {
-		m.persistCooldownStates(context.Background())
-	}
-
-	supportedModels, regEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(authID)
-	projections := make([]registry.ClientModelProjection, 0, len(supportedModels))
-	for _, sm := range supportedModels {
-		if sm == nil || strings.TrimSpace(sm.ID) == "" {
-			continue
-		}
-		projections = append(projections, m.clientModelProjectionForAuth(snapshot, sm.ID, now))
-	}
-	registry.GetGlobalRegistry().ApplyClientModelProjections(authID, regEpoch, snapshot.Generation, projections)
-	if m.scheduler != nil {
-		m.scheduler.upsertAuth(snapshot)
-	}
+	_, errPersist := m.commitModelQuotaChangeLocked(ctx, auth, cooldownRecordsBefore, trackCooldownState, now, releaseMutation)
 	return released, errPersist
 }
 
-// fetchAntigravityQuotaFamilies asks retrieveUserQuotaSummary through the registered
-// Antigravity executor, which sets its own User-Agent, bearer token and proxy.
-func (m *Manager) fetchAntigravityQuotaFamilies(ctx context.Context, auth *Auth, projectID string) (map[string]float64, error) {
+// fetchAntigravityQuotaBuckets asks retrieveUserQuotaSummary through the registered
+// Antigravity executor, which sets its own User-Agent, bearer token and proxy. Callers go
+// through antigravityQuotaSnapshotFor, which enforces the per-auth call budget.
+func (m *Manager) fetchAntigravityQuotaBuckets(ctx context.Context, auth *Auth, projectID string) ([]antigravityQuotaBucketState, error) {
 	body, errMarshal := json.Marshal(map[string]string{"project": projectID})
 	if errMarshal != nil {
 		return nil, errMarshal
@@ -401,7 +423,7 @@ func (m *Manager) fetchAntigravityQuotaFamilies(ctx context.Context, auth *Auth,
 	if errRead != nil {
 		return nil, fmt.Errorf("read quota summary: %w", errRead)
 	}
-	return antigravityQuotaFamilies(data)
+	return parseAntigravityQuotaBuckets(data)
 }
 
 var errAntigravityQuotaDecode = errors.New("decode quota summary")
@@ -437,38 +459,24 @@ func antigravityQuotaErrorCategory(err error) string {
 	return "error"
 }
 
-// revalidateAntigravityAuthQuota checks one auth: token (refreshed through the manager when
-// close to expiry), fence, summary fetch, decision, compare-and-release.
+// revalidateAntigravityAuthQuota checks one auth: a summary through the shared per-auth
+// slot (cached when younger than the fetch budget), fence, decision, compare-and-release.
 func (m *Manager) revalidateAntigravityAuthQuota(ctx context.Context, authID string, settings antigravityQuotaRevalidateSettings) {
-	authCtx, cancel := context.WithTimeout(ctx, antigravityQuotaRevalidateAuthTimeout)
-	defer cancel()
-
-	current, ok := m.GetByID(authID)
-	if !ok || current == nil {
+	snapshot := m.antigravityQuotaSnapshotFor(ctx, authID, antigravityQuotaFetchBudget, settings.reserve, "revalidate")
+	if snapshot == nil {
 		return
 	}
-	identity := formatAuthIdentity(current, "antigravity")
-	if exp, okExp := current.AccessTokenExpirationTime(); !okExp || exp.Before(time.Now().Add(antigravityQuotaTokenMargin)) {
-		if _, errRefresh := m.refreshAuthForRequest(authCtx, authID, ""); errRefresh != nil {
-			log.Warnf("antigravity quota revalidate: %s: token refresh failed, cooldowns kept: %s", identity, antigravityQuotaErrorCategory(errRefresh))
-			return
-		}
-	}
-	// The fence and the auth used for the request come from one locked snapshot, taken
-	// after our own refresh, so token, project and cooldowns belong together.
-	fence, snapshot, ok := m.quotaReleaseFenceFor(authID, time.Now(), settings.minCooldown)
+	fence, current, ok := m.quotaReleaseFenceFor(authID, time.Now(), settings.minCooldown)
 	if !ok {
 		return
 	}
-	if fence.projectID == "" {
-		log.Warnf("antigravity quota revalidate: %s: auth has no project_id, cooldowns kept", identity)
+	identity := formatAuthIdentity(current, "antigravity")
+	if (antigravityQuotaIdentity{registrationEpoch: fence.registrationEpoch, credentialVersion: fence.credentialVersion, projectID: fence.projectID}) != snapshot.identity {
+		log.Debugf("antigravity quota revalidate: %s: credential changed since the quota check, cooldowns kept", identity)
 		return
 	}
-	families, errFetch := m.fetchAntigravityQuotaFamilies(authCtx, snapshot, fence.projectID)
-	if errFetch != nil {
-		log.Warnf("antigravity quota revalidate: %s: quota summary failed, cooldowns kept: %s", identity, antigravityQuotaErrorCategory(errFetch))
-		return
-	}
+	families := antigravityQuotaFamilyMinimums(snapshot.buckets)
+	threshold := math.Max(settings.minLeft, settings.reserve.reserve)
 
 	keys := make([]string, 0, len(fence.models))
 	for key := range fence.models {
@@ -477,22 +485,25 @@ func (m *Manager) revalidateAntigravityAuthQuota(ctx context.Context, authID str
 	sort.Strings(keys)
 	toRelease := make([]string, 0, len(keys))
 	for _, key := range keys {
+		want := fence.models[key]
 		family := antigravityQuotaModelFamily(key)
 		left, present := families[family]
-		if present && left > settings.minLeft {
+		// A cached summary says nothing about a cooldown recorded after it was fetched.
+		if present && left > threshold && want.updatedAt.Before(snapshot.fetchedAt) {
 			toRelease = append(toRelease, key)
 			continue
 		}
-		cooldownLeft := time.Duration(0)
-		if want := fence.models[key]; want.nextRetryAfter.After(want.nextRecoverAt) {
+		cooldownLeft := time.Until(want.nextRecoverAt)
+		if want.nextRetryAfter.After(want.nextRecoverAt) {
 			cooldownLeft = time.Until(want.nextRetryAfter)
-		} else {
-			cooldownLeft = time.Until(want.nextRecoverAt)
 		}
-		if present {
-			log.Debugf("antigravity quota revalidate: %s: kept %s (%s %.0f%% left, cooldown %s)", identity, key, family, left*100, cooldownLeft.Round(time.Second))
-		} else {
+		switch {
+		case !present:
 			log.Debugf("antigravity quota revalidate: %s: kept %s (family %s not in summary, cooldown %s)", identity, key, family, cooldownLeft.Round(time.Second))
+		case left > threshold:
+			log.Debugf("antigravity quota revalidate: %s: kept %s (cooldown newer than the quota check, cooldown %s)", identity, key, cooldownLeft.Round(time.Second))
+		default:
+			log.Debugf("antigravity quota revalidate: %s: kept %s (%s %.0f%% left, cooldown %s)", identity, key, family, left*100, cooldownLeft.Round(time.Second))
 		}
 	}
 	if len(toRelease) == 0 {
@@ -531,8 +542,8 @@ func (m *Manager) antigravityQuotaCandidates(now time.Time, minCooldown time.Dur
 		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") {
 			continue
 		}
-		for _, state := range auth.ModelStates {
-			if deadline, ok := releasableModelQuotaCooldown(auth, state, now); ok && deadline.Sub(now) >= minCooldown {
+		for key, state := range auth.ModelStates {
+			if deadline, ok := releasableModelQuotaCooldown(auth, state, now); ok && deadline.Sub(now) >= minCooldown && !m.antigravityReserveOwnsLocked(id, key, state) {
 				ids = append(ids, id)
 				break
 			}
@@ -559,8 +570,9 @@ func (m *Manager) revalidateAntigravityQuotaCooldowns(ctx context.Context, setti
 }
 
 // runAntigravityQuotaRevalidate is the worker started with the auto-refresh loop; it stops
-// with the same context. Config is re-read every tick, so enabling, disabling or changing
-// the interval takes effect within one tick.
+// with the same context. Each tick runs the quota reserve pass (when on, or to lift its
+// holds after it was turned off) and, when due, the revalidation pass. Config is re-read
+// every tick, so enabling, disabling or changing a setting takes effect within one tick.
 func (m *Manager) runAntigravityQuotaRevalidate(ctx context.Context) {
 	m.runAntigravityQuotaRevalidateEvery(ctx, antigravityQuotaRevalidateTick)
 }
@@ -582,13 +594,20 @@ func (m *Manager) runAntigravityQuotaRevalidateEvery(ctx context.Context, tick t
 		if m.HomeEnabled() {
 			continue
 		}
-		settings, warning := antigravityQuotaRevalidateSettingsFromConfig(m.runtimeConfigSnapshot())
+		cfg := m.runtimeConfigSnapshot()
+		settings, warning := antigravityQuotaRevalidateSettingsFromConfig(cfg)
+		reserve, reserveWarning := antigravityQuotaReserveSettingsFromConfig(cfg)
+		settings.reserve = reserve
+		if reserveWarning != "" {
+			warning = strings.Trim(warning+"; "+reserveWarning, "; ")
+		}
 		if warning != lastWarning {
 			if warning != "" {
-				log.Warnf("antigravity quota revalidate: %s", warning)
+				log.Warnf("antigravity quota: %s", warning)
 			}
 			lastWarning = warning
 		}
+		m.runAntigravityQuotaReservePass(ctx, reserve)
 		if settings.interval <= 0 {
 			lastRun = time.Time{}
 			continue

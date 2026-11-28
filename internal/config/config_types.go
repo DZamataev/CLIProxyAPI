@@ -300,6 +300,17 @@ type AntigravityConfig struct {
 	// QuotaRevalidateMinLeft releases a cooldown only when its quota family's remaining fraction
 	// is greater than this value (0..1). Default 0.02.
 	QuotaRevalidateMinLeft *float64 `yaml:"quota-revalidate-min-left,omitempty" json:"quota-revalidate-min-left,omitempty"`
+
+	// QuotaReserve stops routing a quota family (gemini, argon, carbon, 3p) of an account
+	// once Google's remaining fraction for it is at or below this value, until the bucket
+	// resets, so accounts are never drained to zero; when every account is held, clients get
+	// the usual 429. A fraction in [0,1); 0 (the default) disables it. Invalid values
+	// disable it with a warning.
+	QuotaReserve *float64 `yaml:"quota-reserve,omitempty" json:"quota-reserve,omitempty"`
+
+	// QuotaReserveInterval is the longest gap between two quota checks of an account that
+	// serves traffic (checks are never closer than 15m). Go duration string, default "30m".
+	QuotaReserveInterval string `yaml:"quota-reserve-interval,omitempty" json:"quota-reserve-interval,omitempty"`
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
