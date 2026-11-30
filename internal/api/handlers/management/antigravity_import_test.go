@@ -1,0 +1,377 @@
+package management
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"golang.org/x/crypto/bcrypt"
+)
+
+const (
+	importTestKey   = "import-key-for-tests"
+	importTestToken = "1//0fake-refresh-token-for-import-tests"
+	importTestEmail = "someone@example.test"
+)
+
+type fakeImportService struct {
+	refreshErr   error
+	email        string
+	loadResp     map[string]any
+	loadErr      error
+	onboardID    string
+	onboardErr   error
+	onboardCalls int
+	onboardTier  string
+	gotRefresh   string
+}
+
+func (f *fakeImportService) RefreshAccessToken(_ context.Context, refreshToken string) (*antigravity.TokenResponse, error) {
+	f.gotRefresh = refreshToken
+	if f.refreshErr != nil {
+		return nil, f.refreshErr
+	}
+	return &antigravity.TokenResponse{AccessToken: "ya29.access", ExpiresIn: 3599, TokenType: "Bearer"}, nil
+}
+
+func (f *fakeImportService) FetchUserInfo(context.Context, string) (string, error) {
+	return f.email, nil
+}
+
+func (f *fakeImportService) LoadCodeAssist(context.Context, string) (map[string]any, error) {
+	return f.loadResp, f.loadErr
+}
+
+func (f *fakeImportService) OnboardUser(_ context.Context, _ string, tierID string) (string, error) {
+	f.onboardCalls++
+	f.onboardTier = tierID
+	return f.onboardID, f.onboardErr
+}
+
+func proLoadResp(project string) map[string]any {
+	resp := map[string]any{
+		"currentTier":  map[string]any{"id": "free-tier"},
+		"paidTier":     map[string]any{"id": "g1-pro-tier"},
+		"allowedTiers": []any{map[string]any{"id": "standard-tier", "isDefault": true}},
+	}
+	if project != "" {
+		resp["cloudaicompanionProject"] = project
+	}
+	return resp
+}
+
+type importTestEnv struct {
+	t       *testing.T
+	authDir string
+	manager *coreauth.Manager
+	handler *Handler
+	router  *gin.Engine
+	svc     *fakeImportService
+}
+
+func newImportTestEnv(t *testing.T, key string) *importTestEnv {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	env := &importTestEnv{t: t, authDir: t.TempDir(), manager: coreauth.NewManager(nil, nil, nil)}
+	env.svc = &fakeImportService{email: importTestEmail, loadResp: proLoadResp("proj-123")}
+
+	origFactory := newAntigravityImportService
+	newAntigravityImportService = func(*config.Config) antigravityImportService { return env.svc }
+	t.Cleanup(func() { newAntigravityImportService = origFactory })
+
+	origWait := antigravityImportRegisterWait
+	antigravityImportRegisterWait = 50 * time.Millisecond
+	t.Cleanup(func() { antigravityImportRegisterWait = origWait })
+
+	origLimiter := antigravityImportLimiter
+	antigravityImportLimiter = &antigravityImportGuard{fails: map[string][]time.Time{}, now: time.Now}
+	t.Cleanup(func() { antigravityImportLimiter = origLimiter })
+
+	cfg := &config.Config{AuthDir: env.authDir, Port: 8317}
+	cfg.Antigravity.AccountImportKey = key
+	env.handler = NewHandlerWithoutConfigFilePath(cfg, env.manager)
+	env.router = gin.New()
+	env.router.GET(AntigravityImportPath, env.handler.ServeAntigravityImportPage)
+	env.router.POST(AntigravityImportPath, env.handler.PostAntigravityImport)
+	return env
+}
+
+func (e *importTestEnv) post(body map[string]any) (*httptest.ResponseRecorder, antigravityImportResponse) {
+	e.t.Helper()
+	raw, _ := json.Marshal(body)
+	req := httptest.NewRequest(http.MethodPost, AntigravityImportPath, strings.NewReader(string(raw)))
+	req.Header.Set("Content-Type", "application/json")
+	req.RemoteAddr = "203.0.113.7:51000"
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	var resp antigravityImportResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if strings.Contains(rec.Body.String(), importTestToken) {
+		e.t.Fatalf("response leaks the refresh token: %s", rec.Body.String())
+	}
+	return rec, resp
+}
+
+func (e *importTestEnv) savedFile() map[string]any {
+	e.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(e.authDir, antigravity.CredentialFileName(importTestEmail)))
+	if err != nil {
+		return nil
+	}
+	var data map[string]any
+	if errJSON := json.Unmarshal(raw, &data); errJSON != nil {
+		e.t.Fatalf("saved file is not JSON: %v", errJSON)
+	}
+	return data
+}
+
+func TestAntigravityImportPageDisabledWithoutKey(t *testing.T) {
+	env := newImportTestEnv(t, "")
+	rec := httptest.NewRecorder()
+	env.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, AntigravityImportPath, nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("GET without key: status %d, want 404", rec.Code)
+	}
+	rec, _ = env.post(map[string]any{"key": "", "refresh_token": importTestToken})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST without key: status %d, want 404", rec.Code)
+	}
+}
+
+func TestAntigravityImportPageServed(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	rec := httptest.NewRecorder()
+	env.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, AntigravityImportPath, nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Refresh-токен") {
+		t.Fatalf("GET: status %d", rec.Code)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("CSP = %q", csp)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q", rec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestAntigravityImportWrongKeyIsLimited(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	for i := 0; i < antigravityImportFailsPerIP; i++ {
+		rec, _ := env.post(map[string]any{"key": "wrong", "refresh_token": importTestToken})
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: status %d, want 401", i, rec.Code)
+		}
+	}
+	rec, _ := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken})
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("after %d wrong keys: status %d, want 429", antigravityImportFailsPerIP, rec.Code)
+	}
+	if env.svc.gotRefresh != "" {
+		t.Fatal("a blocked request reached Google")
+	}
+}
+
+func TestAntigravityImportLimiterIgnoresForwardedFor(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	for i := 0; i < antigravityImportFailsPerIP+1; i++ {
+		raw, _ := json.Marshal(map[string]any{"key": "wrong", "refresh_token": importTestToken})
+		req := httptest.NewRequest(http.MethodPost, AntigravityImportPath, strings.NewReader(string(raw)))
+		req.RemoteAddr = "203.0.113.7:51000"
+		req.Header.Set("X-Forwarded-For", "198.51.100."+string(rune('1'+i)))
+		rec := httptest.NewRecorder()
+		env.router.ServeHTTP(rec, req)
+		if i == antigravityImportFailsPerIP && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("spoofed X-Forwarded-For escaped the limit: status %d", rec.Code)
+		}
+	}
+}
+
+func TestAntigravityImportBcryptKey(t *testing.T) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(importTestKey), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := newImportTestEnv(t, string(hash))
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken, "check_only": true})
+	if rec.Code != http.StatusOK || resp.Status != "checked" {
+		t.Fatalf("bcrypt key: status %d %+v", rec.Code, resp)
+	}
+	rec, _ = env.post(map[string]any{"key": string(hash), "refresh_token": importTestToken, "check_only": true})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("the hash itself must not work as the key: status %d", rec.Code)
+	}
+}
+
+func TestAntigravityImportAddsAccount(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": "  " + importTestToken + "\n"})
+	if rec.Code != http.StatusOK || resp.Status != "added" || !resp.OK {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	if env.svc.gotRefresh != importTestToken {
+		t.Fatal("refresh token was not trimmed before the exchange")
+	}
+	data := env.savedFile()
+	if data == nil {
+		t.Fatal("credential file not written")
+	}
+	for key, want := range map[string]string{"type": "antigravity", "refresh_token": importTestToken, "email": importTestEmail, "project_id": "proj-123", "access_token": "ya29.access"} {
+		if got, _ := data[key].(string); got != want {
+			t.Fatalf("%s = %q, want %q", key, got, want)
+		}
+	}
+	info, err := os.Stat(filepath.Join(env.authDir, antigravity.CredentialFileName(importTestEmail)))
+	if err != nil || info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("credential file mode %v, err %v", info.Mode(), err)
+	}
+	if env.svc.onboardCalls != 0 {
+		t.Fatal("onboardUser called for an account that already has a project")
+	}
+}
+
+func TestAntigravityImportOnboardsAccountWithoutProject(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	env.svc.loadResp = proLoadResp("")
+	env.svc.onboardID = "proj-new"
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken})
+	if rec.Code != http.StatusOK || resp.ProjectID != "proj-new" {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	if env.svc.onboardTier != "standard-tier" {
+		t.Fatalf("onboard tier = %q", env.svc.onboardTier)
+	}
+	if got, _ := env.savedFile()["project_id"].(string); got != "proj-new" {
+		t.Fatalf("saved project_id = %q", got)
+	}
+}
+
+func TestAntigravityImportOnboardFailureStillSaves(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	env.svc.loadResp = proLoadResp("")
+	env.svc.onboardErr = errors.New("boom")
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken})
+	if rec.Code != http.StatusOK || resp.Status != "added" || !strings.Contains(resp.Message, "project_id") {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	if _, has := env.savedFile()["project_id"]; has {
+		t.Fatal("project_id saved although onboarding failed")
+	}
+}
+
+func TestAntigravityImportCheckOnlyWritesNothing(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	env.svc.loadResp = proLoadResp("")
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken, "check_only": true})
+	if rec.Code != http.StatusOK || resp.Status != "checked" || resp.PaidTier != "g1-pro-tier" || resp.CurrentTier != "free-tier" {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	if env.savedFile() != nil || env.svc.onboardCalls != 0 {
+		t.Fatal("check_only wrote a file or onboarded")
+	}
+}
+
+func TestAntigravityImportRejectsNoPaidTier(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	env.svc.loadResp = map[string]any{"currentTier": map[string]any{"id": "free-tier"}, "cloudaicompanionProject": "p"}
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken})
+	if rec.Code != http.StatusUnprocessableEntity || resp.Status != "no_paid_tier" || env.savedFile() != nil {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	rec, resp = env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken, "allow_no_pro": true})
+	if rec.Code != http.StatusOK || resp.Status != "added" || env.savedFile() == nil {
+		t.Fatalf("allow_no_pro: status %d %+v", rec.Code, resp)
+	}
+}
+
+func TestAntigravityImportDuplicateAndReplace(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	fileName := "antigravity-legacy-name.json"
+	fullPath := filepath.Join(env.authDir, fileName)
+	oldMeta := map[string]any{"type": "antigravity", "email": strings.ToUpper(importTestEmail), "refresh_token": "1//old", "project_id": "proj-old"}
+	raw, _ := json.Marshal(oldMeta)
+	if err := os.WriteFile(fullPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.manager.Register(context.Background(), &coreauth.Auth{
+		ID: fileName, FileName: fileName, Provider: "antigravity", Metadata: oldMeta,
+		Attributes: map[string]string{coreauth.AttributePath: fullPath},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken})
+	if rec.Code != http.StatusConflict || resp.Status != "exists" || resp.AuthID != fileName {
+		t.Fatalf("duplicate: status %d %+v", rec.Code, resp)
+	}
+	if env.svc.onboardCalls != 0 || env.savedFile() != nil {
+		t.Fatal("duplicate wrote a new file")
+	}
+
+	rec, resp = env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken, "replace": true})
+	if rec.Code != http.StatusOK || resp.Status != "replaced" || resp.AuthID != fileName {
+		t.Fatalf("replace: status %d %+v", rec.Code, resp)
+	}
+	updated, err := os.ReadFile(fullPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data map[string]any
+	_ = json.Unmarshal(updated, &data)
+	if data["refresh_token"] != importTestToken {
+		t.Fatal("replace did not write the new token into the existing file")
+	}
+	if env.savedFile() != nil {
+		t.Fatal("replace created a second file under the canonical name")
+	}
+}
+
+func TestAntigravityImportTokenRejected(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	env.svc.refreshErr = &antigravity.HTTPStatusError{StatusCodeValue: 400, Message: "antigravity token refresh: request failed: status 400: invalid_grant"}
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken})
+	if rec.Code != http.StatusBadRequest || resp.Status != "token_rejected" || !strings.Contains(resp.Message, "invalid_grant") {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+}
+
+func TestAntigravityImportBadTokenShape(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	for _, token := range []string{"short", "1//0abc def ghi jkl mno pqr", strings.Repeat("x", antigravityImportMaxTokenLen+1)} {
+		rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": token})
+		if rec.Code != http.StatusBadRequest || resp.Status != "bad_token" {
+			t.Fatalf("token %.10q: status %d %+v", token, rec.Code, resp)
+		}
+	}
+	if env.svc.gotRefresh != "" {
+		t.Fatal("a malformed token reached Google")
+	}
+}
+
+func TestAntigravityImportValidationRequired(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	env.svc.loadErr = &antigravity.HTTPStatusError{StatusCodeValue: 403,
+		Message: `request failed with status 403: {"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"reason":"VALIDATION_REQUIRED","metadata":{"validation_url":"https://accounts.google.com/verify?x=1&y=2"}}]}}`}
+	rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken})
+	if rec.Code != http.StatusBadGateway || resp.ValidationURL != "https://accounts.google.com/verify?x=1&y=2" {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+}
+
+func TestAntigravityImportMaskEmail(t *testing.T) {
+	if got := antigravityImportMaskEmail("someone@example.test"); got != "some…@example.test" {
+		t.Fatalf("mask = %q", got)
+	}
+	if got := antigravityImportMaskEmail("ab"); got != "ab…" {
+		t.Fatalf("mask = %q", got)
+	}
+}

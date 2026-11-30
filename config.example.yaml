@@ -1295,6 +1295,8 @@ oauth:
                                           # accounts take over, and clients get 429 when every account is held (default 0 = off).
                                           # Quota is checked rarely: at most once per 15 min per account, only after it served traffic.
       # quota-reserve-interval: "30m"     # optional: longest gap between quota checks of a busy account (default 30m, minimum 15m)
+      # account-import-key: ""            # optional: enables the page /antigravity/add to add an account by its refresh token;
+                                          # the page asks for this key (bcrypt hash or plain text; empty = page disabled)
       # Use credits as a last resort after free-tier Claude quota is exhausted.
       antigravity-credits: true
 

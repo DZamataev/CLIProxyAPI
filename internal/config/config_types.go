@@ -311,6 +311,12 @@ type AntigravityConfig struct {
 	// QuotaReserveInterval is the longest gap between two quota checks of an account that
 	// serves traffic (checks are never closer than 15m). Go duration string, default "30m".
 	QuotaReserveInterval string `yaml:"quota-reserve-interval,omitempty" json:"quota-reserve-interval,omitempty"`
+
+	// AccountImportKey enables the page /antigravity/add, where an operator adds an
+	// Antigravity account by its refresh token. The page asks for this key; it is separate
+	// from the management key. A bcrypt hash ("$2a$…", "$2b$…", "$2y$…") or plain text;
+	// empty (the default) disables the page. Never served by the management config API.
+	AccountImportKey string `yaml:"account-import-key,omitempty" json:"-"`
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.

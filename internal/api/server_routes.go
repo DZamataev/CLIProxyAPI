@@ -56,6 +56,11 @@ func (s *Server) setupRoutes() {
 	s.engine.HEAD("/healthz", healthzHandler)
 
 	s.engine.GET("/management.html", s.serveManagementControlPanel)
+	if s.mgmt != nil {
+		// Fork: add an Antigravity account by refresh token (404 until account-import-key is set).
+		s.engine.GET(managementHandlers.AntigravityImportPath, s.mgmt.ServeAntigravityImportPage)
+		s.engine.POST(managementHandlers.AntigravityImportPath, s.mgmt.PostAntigravityImport)
+	}
 	openaiHandlers := openai.NewOpenAIAPIHandler(s.handlers)
 	geminiHandlers := gemini.NewGeminiAPIHandler(s.handlers)
 	claudeCodeHandlers := claude.NewClaudeCodeAPIHandler(s.handlers)

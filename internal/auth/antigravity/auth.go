@@ -286,51 +286,9 @@ func retryAfterFromHeaders(header http.Header) *time.Duration {
 
 // FetchProjectID retrieves the project ID for the authenticated user via loadCodeAssist
 func (o *AntigravityAuth) FetchProjectID(ctx context.Context, accessToken string) (string, error) {
-	userAgent := o.shortUserAgent()
-	loadReqBody := map[string]any{
-		"metadata": antigravityLoadCodeAssistMetadata(),
-	}
-
-	rawBody, errMarshal := json.Marshal(loadReqBody)
-	if errMarshal != nil {
-		return "", fmt.Errorf("marshal request body: %w", errMarshal)
-	}
-
-	endpointURL := fmt.Sprintf("%s/%s:loadCodeAssist", DailyAPIEndpoint, APIVersion)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(string(rawBody)))
+	loadResp, err := o.LoadCodeAssist(ctx, accessToken)
 	if err != nil {
-		return "", fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+accessToken)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, errDo := o.httpClient.Do(req)
-	if errDo != nil {
-		return "", fmt.Errorf("execute request: %w", errDo)
-	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("antigravity loadCodeAssist: close body error: %v", errClose)
-		}
-	}()
-
-	bodyBytes, errRead := io.ReadAll(resp.Body)
-	if errRead != nil {
-		return "", fmt.Errorf("read response: %w", errRead)
-	}
-
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", &HTTPStatusError{
-			StatusCodeValue: resp.StatusCode,
-			Message:         fmt.Sprintf("request failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes))),
-			RetryAfterValue: retryAfterFromHeaders(resp.Header),
-		}
-	}
-
-	var loadResp map[string]any
-	if errDecode := json.Unmarshal(bodyBytes, &loadResp); errDecode != nil {
-		return "", fmt.Errorf("decode response: %w", errDecode)
+		return "", err
 	}
 
 	projectID := extractCloudaicompanionProject(loadResp)
@@ -347,6 +305,136 @@ func (o *AntigravityAuth) FetchProjectID(ctx context.Context, accessToken string
 	}
 
 	return projectID, nil
+}
+
+// LoadCodeAssist calls loadCodeAssist for the account and returns the decoded response
+// (tiers and the cloudaicompanion project, when the account already has one).
+func (o *AntigravityAuth) LoadCodeAssist(ctx context.Context, accessToken string) (map[string]any, error) {
+	userAgent := o.shortUserAgent()
+	loadReqBody := map[string]any{
+		"metadata": antigravityLoadCodeAssistMetadata(),
+	}
+
+	rawBody, errMarshal := json.Marshal(loadReqBody)
+	if errMarshal != nil {
+		return nil, fmt.Errorf("marshal request body: %w", errMarshal)
+	}
+
+	endpointURL := fmt.Sprintf("%s/%s:loadCodeAssist", DailyAPIEndpoint, APIVersion)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL, strings.NewReader(string(rawBody)))
+	if err != nil {
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+accessToken)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, errDo := o.httpClient.Do(req)
+	if errDo != nil {
+		return nil, fmt.Errorf("execute request: %w", errDo)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("antigravity loadCodeAssist: close body error: %v", errClose)
+		}
+	}()
+
+	bodyBytes, errRead := io.ReadAll(resp.Body)
+	if errRead != nil {
+		return nil, fmt.Errorf("read response: %w", errRead)
+	}
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, &HTTPStatusError{
+			StatusCodeValue: resp.StatusCode,
+			Message:         fmt.Sprintf("request failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes))),
+			RetryAfterValue: retryAfterFromHeaders(resp.Header),
+		}
+	}
+
+	var loadResp map[string]any
+	if errDecode := json.Unmarshal(bodyBytes, &loadResp); errDecode != nil {
+		return nil, fmt.Errorf("decode response: %w", errDecode)
+	}
+	return loadResp, nil
+}
+
+// ProjectIDFromLoadCodeAssist returns the cloudaicompanion project of a loadCodeAssist
+// response, or "" when the account has none yet (it still needs onboardUser).
+func ProjectIDFromLoadCodeAssist(loadResp map[string]any) string {
+	return extractCloudaicompanionProject(loadResp)
+}
+
+// DefaultTierIDFromLoadCodeAssist returns the tier onboardUser should use for the account.
+func DefaultTierIDFromLoadCodeAssist(loadResp map[string]any) string {
+	return defaultAntigravityTierID(loadResp)
+}
+
+// TierIDsFromLoadCodeAssist returns the ids of currentTier and paidTier ("" when absent).
+// Pro accounts of the pool answer paidTier g1-pro-tier while currentTier stays free-tier.
+func TierIDsFromLoadCodeAssist(loadResp map[string]any) (currentTier, paidTier string) {
+	tierID := func(key string) string {
+		tier, ok := loadResp[key].(map[string]any)
+		if !ok {
+			return ""
+		}
+		id, _ := tier["id"].(string)
+		return strings.TrimSpace(id)
+	}
+	return tierID("currentTier"), tierID("paidTier")
+}
+
+// RefreshAccessToken exchanges a refresh token for a fresh access token. Google does not
+// return a new refresh token for this grant; the response's RefreshToken is usually empty.
+// The error never contains the refresh token: only the status and Google's error code.
+func (o *AntigravityAuth) RefreshAccessToken(ctx context.Context, refreshToken string) (*TokenResponse, error) {
+	refreshToken = strings.TrimSpace(refreshToken)
+	if refreshToken == "" {
+		return nil, fmt.Errorf("antigravity token refresh: missing refresh token")
+	}
+	data := url.Values{}
+	data.Set("client_id", ClientID)
+	data.Set("client_secret", ClientSecret)
+	data.Set("refresh_token", refreshToken)
+	data.Set("grant_type", "refresh_token")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, TokenEndpoint, strings.NewReader(data.Encode()))
+	if err != nil {
+		return nil, fmt.Errorf("antigravity token refresh: create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	resp, errDo := o.httpClient.Do(req)
+	if errDo != nil {
+		return nil, fmt.Errorf("antigravity token refresh: execute request failed")
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("antigravity token refresh: close body error: %v", errClose)
+		}
+	}()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		var oauthErr struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(bodyBytes, &oauthErr)
+		msg := fmt.Sprintf("antigravity token refresh: request failed: status %d", resp.StatusCode)
+		if code := strings.TrimSpace(oauthErr.Error); code != "" && len(code) <= 64 {
+			msg += ": " + code
+		}
+		return nil, &HTTPStatusError{StatusCodeValue: resp.StatusCode, Message: msg}
+	}
+
+	var token TokenResponse
+	if errDecode := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&token); errDecode != nil {
+		return nil, fmt.Errorf("antigravity token refresh: decode response failed")
+	}
+	if strings.TrimSpace(token.AccessToken) == "" {
+		return nil, fmt.Errorf("antigravity token refresh: response missing access token")
+	}
+	return &token, nil
 }
 
 // OnboardUser attempts to fetch the project ID via onboardUser by polling for completion
