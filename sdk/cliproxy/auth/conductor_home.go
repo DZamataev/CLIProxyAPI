@@ -2049,23 +2049,45 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	case http.StatusBadRequest:
 		return hasRPC && rpcErr.IsScopeInsufficientForHTTPStatus(status)
 	case http.StatusTooManyRequests:
-		if hasRPC {
-			for _, reason := range rpcErr.ErrorInfoReasons {
-				switch reason {
-				case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
-					return true
-				}
-			}
-			body = rpcErr.Message
-		} else if body == "" {
-			body = extractErrorBody(err)
-		}
-		lower := strings.ToLower(body)
-		return hasAntigravityHardQuotaMessageText(body) ||
-			!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower)
+		// homelab: a quota exhaustion of one account (QUOTA_EXHAUSTED, "Individual quota
+		// reached") is credential-scoped, not a denial of the request. Upstream (bdf40d52,
+		// v8.1.9) made it terminal, so the 429 reached the client although other pool
+		// accounts were healthy; the account is cooled down and the request fails over,
+		// as up to v8.0.80. The paid credits lane stays closed for it:
+		// isAntigravityQuotaExhausted429 keeps upstream's classification for that gate.
+		return false
 	default:
 		return false
 	}
+}
+
+// isAntigravityQuotaExhausted429 reports an Antigravity 429 that upstream classifies as a
+// full quota exhaustion (homelab: split out of isAntigravityTerminalPolicyStopError, which
+// no longer stops the request on it). Used only to keep such errors out of the paid AI
+// credits fallback.
+func isAntigravityQuotaExhausted429(provider string, err error) bool {
+	if strings.TrimSpace(provider) == "" {
+		provider = attemptProviderFromError(err)
+	}
+	if !isAntigravityProvider(provider) || err == nil || isCloudflareChallengeError(err) || statusCodeFromError(err) != http.StatusTooManyRequests {
+		return false
+	}
+	body := antigravityGoogleRPCErrorBodyFromError(err)
+	rpcErr, hasRPC := antigravity.ParseGoogleInBandRPCError([]byte(body))
+	if hasRPC {
+		for _, reason := range rpcErr.ErrorInfoReasons {
+			switch reason {
+			case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
+				return true
+			}
+		}
+		body = rpcErr.Message
+	} else if body == "" {
+		body = extractErrorBody(err)
+	}
+	lower := strings.ToLower(body)
+	return hasAntigravityHardQuotaMessageText(body) ||
+		!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower)
 }
 
 // IsAntigravityValidationRequiredError reports whether err is a 403 VALIDATION_REQUIRED challenge.
@@ -2682,7 +2704,8 @@ func shouldAttemptAntigravityCreditsFallbackForProvider(m *Manager, provider str
 		isRequestInvalidError(lastErr) ||
 		IsTerminalAuthError(lastErr) ||
 		isTransientRateLimitError(lastErr) ||
-		isAntigravityTerminalPolicyStopError(effectiveProvider, lastErr) {
+		isAntigravityTerminalPolicyStopError(effectiveProvider, lastErr) ||
+		isAntigravityQuotaExhausted429(effectiveProvider, lastErr) {
 		return false
 	}
 	status := statusCodeFromError(lastErr)

@@ -949,8 +949,10 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 				} else {
 					_, errRun = manager.Execute(context.Background(), []string{"antigravity", "openai"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
 				}
-				if !errors.Is(errRun, quota429) {
-					t.Errorf("error = %v, want original quota denial %v", errRun, quota429)
+				// homelab: the Antigravity quota exhaustion fails over to the next candidate
+				// (here OpenAI, whose policy denial ends the request); still no credits.
+				if !errors.Is(errRun, aiPolicyQuota429) {
+					t.Errorf("error = %v, want the OpenAI policy denial %v", errRun, aiPolicyQuota429)
 				}
 				if calls := agExec.NormalCalls(); len(calls) != 1 || calls[0] != agAuthID {
 					t.Errorf("Antigravity calls = %v, want [%s]", calls, agAuthID)
@@ -958,8 +960,8 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 				if credits := agExec.CreditsCalls(); len(credits) != 0 {
 					t.Errorf("credits calls = %v, want none", credits)
 				}
-				if calls := openAIExec.recordedCalls(); len(calls) != 0 {
-					t.Errorf("OpenAI calls = %v, want none", calls)
+				if calls := openAIExec.recordedCalls(); len(calls) != 1 || calls[0] != openAIAuthID {
+					t.Errorf("OpenAI calls = %v, want [%s]", calls, openAIAuthID)
 				}
 			})
 		}

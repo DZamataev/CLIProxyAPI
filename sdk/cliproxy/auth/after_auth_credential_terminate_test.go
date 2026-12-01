@@ -630,7 +630,9 @@ func TestAfterAuthCredentialTerminateAllowsNormalRetryAndPreservesAcrossRounds(t
 
 func TestAfterAuthCredentialTerminateAntigravityCreditsFallback(t *testing.T) {
 	for _, mode := range []string{"execute", "stream"} {
-		t.Run("quota-denial-stops/"+mode, func(t *testing.T) {
+		// homelab: a quota-exhausted account fails over to the next one (upstream stops the
+		// request); the paid credits lane stays closed either way.
+		t.Run("quota-exhaustion-fails-over-without-credits/"+mode, func(t *testing.T) {
 			model := "claude-antigravity-cred-term-failover-" + mode
 			executor := &afterAuthTestExecutor{
 				id: "antigravity",
@@ -675,13 +677,13 @@ func TestAfterAuthCredentialTerminateAntigravityCreditsFallback(t *testing.T) {
 			}
 			payload, errInvoke := invokeAfterAuthMode(manager, "antigravity", model, mode, opts)
 			if len(payload) != 0 || statusCodeFromError(errInvoke) != http.StatusTooManyRequests || errInvoke.Error() != "quota_exhausted" {
-				t.Errorf("result = (%q, %v), want original 429 and no payload", payload, errInvoke)
+				t.Errorf("result = (%q, %v), want the 429 of the last exhausted account and no payload", payload, errInvoke)
 			}
-			if calls := executor.Calls(); len(calls) != 1 || calls[0] != "ag-a" {
-				t.Errorf("executor calls = %v, want [ag-a]", calls)
+			if calls := executor.Calls(); len(calls) != 2 || calls[0] != "ag-a" || calls[1] != "ag-b" {
+				t.Errorf("executor calls = %v, want [ag-a ag-b]", calls)
 			}
-			if len(intercepts) != 1 || intercepts[0] != "ag-a" {
-				t.Errorf("intercepts = %v, want [ag-a]", intercepts)
+			if len(intercepts) != 2 || intercepts[0] != "ag-a" || intercepts[1] != "ag-b" {
+				t.Errorf("intercepts = %v, want [ag-a ag-b]", intercepts)
 			}
 		})
 
