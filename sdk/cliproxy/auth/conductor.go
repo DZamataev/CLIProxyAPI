@@ -261,6 +261,10 @@ type Manager struct {
 	// call budget and reserve holds (fork-only). Innermost lock: after lockAuthMutation and m.mu.
 	antigravityQuotaMu      sync.Mutex
 	antigravityQuotaRecords map[string]*antigravityQuotaRecord
+	// antigravityQuotaFeed is the quota-reset feed poller state (fork-only), touched only
+	// by the revalidate loop goroutine; the announced reset time it learns is applied to
+	// the records under antigravityQuotaMu.
+	antigravityQuotaFeed antigravityQuotaResetFeedState
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
 	refreshJobs map[string]*authRefreshJob
 

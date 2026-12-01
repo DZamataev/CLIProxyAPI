@@ -312,6 +312,13 @@ type AntigravityConfig struct {
 	// serves traffic (checks are never closer than 15m). Go duration string, default "30m".
 	QuotaReserveInterval string `yaml:"quota-reserve-interval,omitempty" json:"quota-reserve-interval,omitempty"`
 
+	// QuotaResetFeed is the URL of a JSON feed of announced Antigravity quota resets
+	// (resetgemini.com format: {"data":[{"kind":"reset","scope":"all","product":"antigravity",
+	// "announced_at":"…"}]}), polled every 15 minutes. A reset newer than an account's last
+	// quota summary lifts the reserve holds of that account and marks the summary stale, so
+	// the next check asks Google afresh. Empty (the default) disables it.
+	QuotaResetFeed string `yaml:"quota-reset-feed,omitempty" json:"quota-reset-feed,omitempty"`
+
 	// AccountImportKey enables the page /antigravity/add, where an operator adds an
 	// Antigravity account by its refresh token. The page asks for this key; it is separate
 	// from the management key. A bcrypt hash ("$2a$…", "$2b$…", "$2y$…") or plain text;

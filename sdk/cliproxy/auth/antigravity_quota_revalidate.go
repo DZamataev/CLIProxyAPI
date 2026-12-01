@@ -609,6 +609,10 @@ func (m *Manager) runAntigravityQuotaRevalidateEvery(ctx context.Context, tick t
 			}
 			lastWarning = warning
 		}
+		if m.antigravityQuotaRevalidateMu.TryLock() {
+			m.pollAntigravityQuotaResetFeed(ctx, cfg, time.Now())
+			m.antigravityQuotaRevalidateMu.Unlock()
+		}
 		m.runAntigravityQuotaReservePass(ctx, reserve)
 		if settings.interval <= 0 {
 			lastRun = time.Time{}

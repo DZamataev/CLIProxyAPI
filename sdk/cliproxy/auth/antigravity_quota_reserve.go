@@ -39,6 +39,11 @@ const (
 	// Deadline for a bucket at or below the reserve that reports no reset time, counted
 	// from the fetch; the next check decides again.
 	antigravityQuotaReserveUnknownReset = 10 * time.Minute
+
+	// antigravityReserveHoldRecheck is how often a confirmed hold is checked against
+	// Google before its deadline: Google resets quotas for everyone now and then
+	// (announced, not scheduled), and a weekly hold would otherwise sit for days.
+	antigravityReserveHoldRecheck = time.Hour
 )
 
 type antigravityQuotaReserveSettings struct {
@@ -123,8 +128,20 @@ type antigravityQuotaRecord struct {
 	servedMark int64 // Success+Failed when the last slot was taken
 	// holdExpired: a reserve hold of this auth has run out, so fresh data is needed even
 	// though the hold kept the auth from serving. holdPredicted: a hold awaits confirmation.
-	holdExpired          bool
-	holdPredicted        bool
+	holdExpired   bool
+	holdPredicted bool
+	// holdActive: the reserve owns a hold of this auth that has not run out yet; a
+	// confirmed hold is re-checked every antigravityReserveHoldRecheck, so an early quota
+	// reset at Google is noticed within that time instead of at the hold's deadline.
+	holdActive bool
+	// summaryStale: the summary no longer tells the truth, because another writer took a
+	// hold over (reset-quota, a success, a real 429) or a quota reset was announced after
+	// it was fetched. A stale summary places no hold and is not served from the cache;
+	// the auth is due for a fresh check. A stored fetch clears it.
+	summaryStale bool
+	// resetLift: an announced quota reset makes the holds of this auth baseless; the next
+	// reserve pass lifts them without waiting for a fetch.
+	resetLift            bool
 	holds                map[string]antigravityReserveHold // ModelStates key → the hold as committed
 	heldFamilies         map[string]bool                   // families with a logged hold start
 	missingProjectWarned bool
@@ -200,7 +217,7 @@ func (m *Manager) antigravityQuotaSnapshotFor(ctx context.Context, authID string
 		record := m.antigravityQuotaRecordLocked(auth)
 		// After waiting, only the result of the flight waited for counts (a failed flight
 		// leaves the previous summary, which must still pass the caller's maxAge).
-		if cached := record.summary; cached != nil && cached.identity == record.identity &&
+		if cached := record.summary; cached != nil && cached.identity == record.identity && !record.summaryStale &&
 			((waited && !cached.fetchedAt.Before(waitStart)) || now.Sub(cached.fetchedAt) < maxAge) {
 			m.antigravityQuotaMu.Unlock()
 			m.mu.RUnlock()
@@ -272,8 +289,13 @@ func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, ident
 	}
 	live := m.auths[authID]
 	if errFetch == nil && live != nil && m.antigravityQuotaRecords[authID] == record && antigravityQuotaIdentityOf(live) == fetchIdentity && record.identity == fetchIdentity {
-		record.rates = antigravityQuotaBurnRates(record.summary, fetched)
+		if record.summaryStale {
+			record.rates = nil // a reset or a takeover in between: no burn rate across it
+		} else {
+			record.rates = antigravityQuotaBurnRates(record.summary, fetched)
+		}
 		record.summary = fetched
+		record.summaryStale = false
 		record.served = authServedCount(live) > slotMark
 		record.servedMark = slotMark
 		record.nextDueAt = record.lastFetchAt.Add(antigravityQuotaNextCheckDelay(fetched, record.rates, reserve))
@@ -486,8 +508,11 @@ func (m *Manager) commitModelQuotaChangeLocked(ctx context.Context, auth *Auth, 
 // writeAntigravityReserveHold shapes state exactly like a plain quota cooldown (so the
 // selector, scheduler shards, registry and cooldown view treat it as one) and stamps the
 // execution watermark so a success dispatched before the hold cannot clear it.
-func (m *Manager) writeAntigravityReserveHold(state *ModelState, family string, left float64, deadline, now time.Time) {
+func (m *Manager) writeAntigravityReserveHold(state *ModelState, family string, left float64, predicted bool, reserve float64, deadline, now time.Time) {
 	message := fmt.Sprintf("quota reserve: %s %.0f%% left", family, left*100)
+	if predicted {
+		message = fmt.Sprintf("quota reserve: %s %.0f%% left at the last check, predicted to reach %.0f%% by now", family, left*100, reserve*100)
+	}
 	state.Status = StatusError
 	state.StatusMessage = message
 	state.Unavailable = true
@@ -519,8 +544,26 @@ func (m *Manager) applyAntigravityReserve(ctx context.Context, authID string, re
 	}
 	m.antigravityQuotaMu.Lock()
 	record := m.antigravityQuotaRecordLocked(auth)
+	// An announced reset lifts the holds blindly only while no fresh summary came in since;
+	// a summary fetched in this pass decides on its own.
+	resetLift := record.resetLift && record.summaryStale && !liftAll
+	record.resetLift = false
+	liftAll = liftAll || resetLift
+	// Forget holds another writer (a real 429, a success, reset-quota) has taken over since
+	// refreshAntigravityReserveRecords swept them. A summary fetched after the takeover is
+	// still the truth; an older one is not, and places nothing until a fresh one.
+	for key, hold := range record.holds {
+		state := auth.ModelStates[key]
+		if state != nil && hold.fence.equal(modelQuotaFenceOf(state)) {
+			continue
+		}
+		delete(record.holds, key)
+		if state == nil || record.summary == nil || record.summary.fetchedAt.Before(state.UpdatedAt) {
+			record.summaryStale = true
+		}
+	}
 	var families map[string]antigravityReserveFamily
-	if !liftAll && record.summary != nil && record.summary.identity == record.identity {
+	if !liftAll && !record.summaryStale && record.summary != nil && record.summary.identity == record.identity {
 		families = antigravityReserveFamilies(record.summary, record.rates, reserve, record.served, now)
 	}
 	if record.holds == nil {
@@ -535,6 +578,7 @@ func (m *Manager) applyAntigravityReserve(ctx context.Context, authID string, re
 		deadline     time.Time
 		predicted    bool
 		reserveOff   bool
+		quotaReset   bool
 	}
 	var logs []familyLog
 	var cooldownRecordsBefore []CooldownStateRecord
@@ -543,12 +587,6 @@ func (m *Manager) applyAntigravityReserve(ctx context.Context, authID string, re
 		cooldownRecordsBefore = m.cooldownStateRecordsForAuthLocked(auth, now)
 	}
 	changed := false
-	// Forget holds another writer (a real 429, a success, reset-quota) has taken over.
-	for key, hold := range record.holds {
-		if state := auth.ModelStates[key]; state == nil || !hold.fence.equal(modelQuotaFenceOf(state)) {
-			delete(record.holds, key)
-		}
-	}
 	lifted := make(map[string]bool)
 	for key, hold := range record.holds {
 		decision, known := families[hold.family]
@@ -562,7 +600,7 @@ func (m *Manager) applyAntigravityReserve(ctx context.Context, authID string, re
 	}
 	for family := range lifted {
 		if record.heldFamilies[family] {
-			logs = append(logs, familyLog{family: family, kind: "lifted", left: families[family].left, reserveOff: liftAll})
+			logs = append(logs, familyLog{family: family, kind: "lifted", left: families[family].left, reserveOff: liftAll && !resetLift, quotaReset: resetLift})
 			delete(record.heldFamilies, family)
 		}
 	}
@@ -590,7 +628,7 @@ func (m *Manager) applyAntigravityReserve(ctx context.Context, authID string, re
 				state = &ModelState{}
 				auth.ModelStates[key] = state
 			}
-			m.writeAntigravityReserveHold(state, family, decision.left, decision.deadline, now)
+			m.writeAntigravityReserveHold(state, family, decision.left, decision.predicted, reserve, decision.deadline, now)
 			record.holds[key] = antigravityReserveHold{fence: modelQuotaFenceOf(state), family: family, predicted: decision.predicted}
 			held = true
 			changed = true
@@ -625,6 +663,8 @@ func (m *Manager) applyAntigravityReserve(ctx context.Context, authID string, re
 				suffix = " (predicted from burn rate)"
 			}
 			log.Infof("antigravity quota reserve: hold %s family=%s left=%.0f%% until %s%s", identity, entry.family, entry.left*100, entry.deadline.UTC().Format(time.RFC3339), suffix)
+		} else if entry.quotaReset {
+			log.Infof("antigravity quota reserve: lifted %s family=%s (quota reset announced)", identity, entry.family)
 		} else if entry.reserveOff {
 			log.Infof("antigravity quota reserve: lifted %s family=%s (reserve turned off)", identity, entry.family)
 		} else {
@@ -660,14 +700,21 @@ func (m *Manager) refreshAntigravityReserveRecords(now time.Time) []string {
 		if authServedCount(auth) > record.servedMark {
 			record.served = true
 		}
-		record.holdExpired, record.holdPredicted = false, false
+		record.holdExpired, record.holdPredicted, record.holdActive = false, false, false
 		for key, hold := range record.holds {
 			state := auth.ModelStates[key]
 			if state == nil || !hold.fence.equal(modelQuotaFenceOf(state)) {
+				// Taken over by another writer (reset-quota, a success, a real 429) before
+				// this pass fetched anything: the summary the hold came from is no longer
+				// the truth, and the account is due for a fresh one in this very pass.
+				delete(record.holds, key)
+				record.summaryStale = true
 				continue
 			}
 			if !state.NextRetryAfter.After(now) {
 				record.holdExpired = true
+			} else {
+				record.holdActive = true
 			}
 			if hold.predicted {
 				record.holdPredicted = true
@@ -690,7 +737,8 @@ func (m *Manager) refreshAntigravityReserveRecords(now time.Time) []string {
 // antigravityReserveDue reports whether the reserve should check authID now: its slot is
 // free, its next check is due and it served traffic since the last check, or a hold of it
 // ran out or is only predicted (a hold keeps the auth from serving, so traffic cannot be
-// the trigger). A confirmed hold needs no check before its deadline.
+// the trigger), or its summary went stale. A confirmed hold is re-checked every
+// antigravityReserveHoldRecheck regardless of nextDueAt.
 func (m *Manager) antigravityReserveDue(authID string, now time.Time) bool {
 	m.antigravityQuotaMu.Lock()
 	defer m.antigravityQuotaMu.Unlock()
@@ -701,10 +749,13 @@ func (m *Manager) antigravityReserveDue(authID string, now time.Time) bool {
 	if !record.lastFetchAt.IsZero() && now.Sub(record.lastFetchAt) < antigravityQuotaFetchBudget {
 		return false
 	}
+	if record.holdActive && !record.lastFetchAt.IsZero() && now.Sub(record.lastFetchAt) >= antigravityReserveHoldRecheck {
+		return true // a confirmed hold, re-checked rarely: Google may reset quotas early
+	}
 	if now.Before(record.nextDueAt) {
 		return false
 	}
-	return record.served || record.holdExpired || record.holdPredicted
+	return record.served || record.holdExpired || record.holdPredicted || record.summaryStale
 }
 
 // antigravityReserveHeldAuths lists the auths with a reserve hold record.
