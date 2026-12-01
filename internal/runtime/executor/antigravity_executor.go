@@ -1054,6 +1054,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 
 	// --- Whitelist: save only the headers we need from the original request ---
 	contentType := httpReq.Header.Get("Content-Type")
+	userAgent := antigravityHTTPRequestUserAgent(httpReq.Header.Get("User-Agent"), auth)
 
 	// Wipe ALL incoming headers
 	for k := range httpReq.Header {
@@ -1065,7 +1066,7 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 		httpReq.Header.Set("Content-Type", contentType)
 	}
 	// Content-Length is managed automatically by Go's http.Client from the Body
-	httpReq.Header.Set("User-Agent", resolveUserAgent(auth))
+	httpReq.Header.Set("User-Agent", userAgent)
 
 	// Inject Authorization: Bearer <token>
 	if err := e.PrepareRequest(httpReq, auth); err != nil {
@@ -1074,6 +1075,18 @@ func (e *AntigravityExecutor) HttpRequest(ctx context.Context, auth *cliproxyaut
 
 	httpClient := newAntigravityHTTPClient(ctx, e.cfg, auth, 0)
 	return helps.WithAntigravityHTTPClientTrace(httpClient, auth, "http_request").Do(httpReq)
+}
+
+// antigravityHTTPRequestUserAgent keeps a caller's Antigravity Hub User-Agent and replaces
+// anything else with the runtime one (fork-only). Since 2026-12-01 Google returns the
+// Gemini groups of retrieveUserQuotaSummary only to the Hub identity
+// ("antigravity/hub/<version> (…)"), which the quota reserve and revalidator send; every
+// other caller keeps getting the runtime User-Agent.
+func antigravityHTTPRequestUserAgent(incoming string, auth *cliproxyauth.Auth) string {
+	if ua := strings.TrimSpace(incoming); strings.HasPrefix(strings.ToLower(ua), "antigravity/hub/") {
+		return ua
+	}
+	return resolveUserAgent(auth)
 }
 
 // SupportsApplyPatch reports the actual executor contract, independent of its provider name.

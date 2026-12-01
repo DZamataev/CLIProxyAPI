@@ -15,6 +15,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -411,6 +412,9 @@ func (m *Manager) fetchAntigravityQuotaBuckets(ctx context.Context, auth *Auth, 
 		return nil, errReq
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// The Hub identity: with the runtime User-Agent Google leaves the Gemini groups out of
+	// the summary (since 2026-12-01; the management panel and T3 send the Hub one too).
+	req.Header.Set("User-Agent", misc.AntigravityUserAgent())
 	resp, errDo := m.HttpRequest(ctx, auth, req)
 	if errDo != nil {
 		return nil, errDo

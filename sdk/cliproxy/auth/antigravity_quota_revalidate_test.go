@@ -31,6 +31,7 @@ type agQuotaTestExecutor struct {
 	authHeaders  []string
 	bodies       []string
 	contentTypes []string
+	userAgents   []string
 	refreshErr   error
 	fetchErr     error
 	duringFetch  func()
@@ -73,6 +74,7 @@ func (e *agQuotaTestExecutor) HttpRequest(ctx context.Context, auth *Auth, req *
 	e.authHeaders = append(e.authHeaders, req.Header.Get("Authorization"))
 	e.bodies = append(e.bodies, string(body))
 	e.contentTypes = append(e.contentTypes, req.Header.Get("Content-Type"))
+	e.userAgents = append(e.userAgents, req.Header.Get("User-Agent"))
 	hook := e.duringFetch
 	fetchErr := e.fetchErr
 	e.mu.Unlock()

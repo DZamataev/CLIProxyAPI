@@ -360,3 +360,17 @@ func TestAntigravityQuotaResetFeed_ReserveOffWithPendingLift(t *testing.T) {
 		t.Fatalf("pending lift flag left behind")
 	}
 }
+
+// Since 2026-12-01 Google returns the Gemini groups only to the Hub identity.
+func TestAntigravityQuotaFetchSendsHubUserAgent(t *testing.T) {
+	manager, exec, _ := newAGReserveManager(t, agSummary(agBucket("gemini-5h", 0.5, time.Now().Add(time.Hour))))
+	const id = "ag-hub-ua"
+	registerAGReserveAuth(t, manager, id, []string{"gemini-4-neon-xhigh"}, nil)
+	agReserveMakeDue(manager, id)
+	manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
+	if len(exec.userAgents) != 1 || !strings.HasPrefix(exec.userAgents[0], "antigravity/hub/") {
+		t.Fatalf("quota fetch User-Agent = %q, want the antigravity/hub/ identity", exec.userAgents)
+	}
+}
