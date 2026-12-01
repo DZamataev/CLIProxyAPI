@@ -8,6 +8,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // TestIssue7702AntigravityPostRefreshCreditsHasBoundedTimeout reproduces issue
@@ -48,7 +50,7 @@ func TestIssue7702AntigravityPostRefreshCreditsHasBoundedTimeout(t *testing.T) {
 		// A long-lived caller context with no deadline, matching a background
 		// refresh lifecycle. The stalled loadCodeAssist must still be bounded.
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", transport)
-		executor := &AntigravityExecutor{}
+		executor := newIssue6199AntigravityCreditsExecutor()
 
 		updated := issue6199RefreshForCreditsLifecycle(t, executor, ctx, auth)
 		if updated == nil {
@@ -71,7 +73,7 @@ func TestIssue7702AntigravityPostRefreshCreditsHasBoundedTimeout(t *testing.T) {
 		<-timer.C
 		synctest.Wait()
 
-		stateVal, ok := antigravityCreditsHintRefreshByID.Load(auth.ID)
+		stateVal, ok := antigravityCreditsHintRefreshByID.Load(antigravityCreditsRefreshKey(auth))
 		if !ok {
 			t.Fatal("expected credits refresh state to be registered for auth")
 		}
@@ -96,6 +98,8 @@ func TestIssue7702AntigravityPostRefreshCreditsHasBoundedTimeout(t *testing.T) {
 		recovered := issue6199AntigravityAuth(t.Name(), t.Name()+"-refresh")
 		issue6199RefreshForCreditsLifecycle(t, executor, ctx, recovered)
 		synctest.Wait()
-		issue6199AssertCreditsBalance(t, auth.ID, 900)
+		if hint, ok := cliproxyauth.GetAntigravityCreditsHintForAuth(updated); !ok || !hint.Available || hint.CreditAmount != 900 {
+			t.Fatalf("published credits hint = %+v (found=%v), want available balance 900", hint, ok)
+		}
 	})
 }

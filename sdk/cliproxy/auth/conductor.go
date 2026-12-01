@@ -45,6 +45,13 @@ type RequestAuthPreparer interface {
 	PrepareRequestAuth(ctx context.Context, auth *Auth) (*Auth, error)
 }
 
+// HomePluginRequestAuthPreparer lets a credential provider also prepare auth
+// that a Home-selected plugin will consume without running the provider executor.
+type HomePluginRequestAuthPreparer interface {
+	RequestAuthPreparer
+	ShouldPrepareHomePluginRequestAuth(auth *Auth) bool
+}
+
 // ExecutionSessionCloser allows executors to release per-session runtime resources.
 type ExecutionSessionCloser interface {
 	CloseExecutionSession(sessionID string)
@@ -85,6 +92,11 @@ type Result struct {
 	// CompletedResponse reports that the upstream execution produced a completed
 	// generation response (as opposed to an incomplete stream or non-generation call).
 	CompletedResponse bool
+	// OperatorVerify marks the result of an operator-triggered, account-pinned
+	// VerifyInference probe. A completed response from such a probe is direct
+	// evidence that the credential can serve again, so it may release an active
+	// credential_quota cooldown that ordinary client traffic must leave in place.
+	OperatorVerify bool
 	// RetryAfter carries a provider supplied retry hint (e.g. 429 retryDelay).
 	RetryAfter *time.Duration
 	// CredentialScope indicates that the failure affects the whole credential across models (e.g. Anthropic 5h/7d unified limits).
@@ -139,6 +151,10 @@ type PluginSchedulerContinuity interface {
 
 type pluginSchedulerState interface {
 	HasScheduler() bool
+}
+
+type pluginSchedulerPriorityPool interface {
+	SchedulerWantsAllPriorityCandidates() bool
 }
 
 // StoppableSelector is an optional interface for selectors that hold resources.
@@ -198,7 +214,7 @@ type Manager struct {
 	executors                 map[string]ProviderExecutor
 	executorRevisions         map[string]uint64
 	selector                  Selector
-	hook                      Hook
+	hook                      *hookChain
 	resultPolicy              atomic.Pointer[resultPolicyHolder]
 	mu                        sync.RWMutex
 	selectorMu                sync.Mutex
@@ -206,15 +222,17 @@ type Manager struct {
 	syncSchedulerMu           sync.Mutex
 	// executionSeq stamps upstream dispatches with a monotonic sequence used
 	// to reject cooldown clears from executions dispatched before the cooldown.
-	executionSeq       atomic.Uint64
-	structuralEpoch    atomic.Uint64
-	syncedVersion      atomic.Uint64
-	auths              map[string]*Auth
-	authEpochs         map[string]uint64
-	authChangeWatchers map[string]map[chan struct{}]struct{}
-	scheduler          *authScheduler
+	executionSeq                atomic.Uint64
+	structuralEpoch             atomic.Uint64
+	syncedVersion               atomic.Uint64
+	antigravitySuppressionOwner atomic.Uint64
+	auths                       map[string]*Auth
+	authEpochs                  map[string]uint64
+	authChangeWatchers          map[string]map[chan struct{}]struct{}
+	scheduler                   *authScheduler
 	// pluginScheduler runs outside m.mu before falling back to native selection.
-	pluginScheduler PluginScheduler
+	pluginScheduler     PluginScheduler
+	homePluginExecutors HomePluginExecutorResolver
 	// continuityClock overrides time.Now and timer waiting in unit tests.
 	continuityClock continuityClock
 	// homeRuntimeAuths retains legacy session auth lookups for non-execution callers.
@@ -241,8 +259,8 @@ type Manager struct {
 	// apiKeyModelRouting atomically publishes per-auth aliases and configured capabilities.
 	apiKeyModelRouting atomic.Value
 
-	// modelPoolOffsets tracks per-auth alias pool rotation state.
-	modelPoolOffsets map[string]int
+	// modelPoolOffsets tracks per-auth alias pool rotation state keyed by auth ID and pool key.
+	modelPoolOffsets map[string]map[string]int
 
 	// runtimeConfig stores the latest application config for request-time decisions.
 	// It is initialized in NewManager; never Load() before first Store().
@@ -267,6 +285,9 @@ type Manager struct {
 	antigravityQuotaFeed antigravityQuotaResetFeedState
 	// refreshJobs retains queued and running jobs across loop restarts under m.mu.
 	refreshJobs map[string]*authRefreshJob
+	// autoRefreshInFlight counts auto-refresh workers still refreshing or persisting under m.mu.
+	autoRefreshInFlight int
+	autoRefreshIdleCh   chan struct{}
 
 	// refreshLocks serializes credential refresh and request-auth preparation
 	// per auth ID so concurrent refreshes, 401 recoveries, and preparations do
@@ -302,7 +323,7 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		executors:             make(map[string]ProviderExecutor),
 		executorRevisions:     make(map[string]uint64),
 		selector:              selector,
-		hook:                  hook,
+		hook:                  &hookChain{primary: hook},
 		auths:                 make(map[string]*Auth),
 		authEpochs:            make(map[string]uint64),
 		homeRuntimeAuths:      make(map[string]map[string]*Auth),
@@ -310,8 +331,9 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 		homeSessionSelections: make(map[string]map[homeSessionSelectionKey]*HomeDispatchSelection),
 		homePrepareFlights:    make(map[string]*homeAuthPrepareFlight),
 		providerOffsets:       make(map[string]int),
-		modelPoolOffsets:      make(map[string]int),
+		modelPoolOffsets:      make(map[string]map[string]int),
 	}
+	manager.antigravitySuppressionOwner.Store(NextAntigravitySuppressionOwnerID())
 	// atomic.Value requires non-nil initial value.
 	manager.runtimeConfig.Store(&internalconfig.Config{})
 	manager.apiKeyModelRouting.Store(&apiKeyModelRoutingSnapshot{config: &internalconfig.Config{}})
@@ -321,6 +343,22 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	}
 	manager.scheduler = newAuthScheduler(selector)
 	return manager
+}
+
+// AntigravitySuppressionOwnerID returns the stable non-zero owner identifier
+// used to scope Antigravity AICode metadata suppression entries for this manager.
+func (m *Manager) AntigravitySuppressionOwnerID() uint64 {
+	if m == nil {
+		return 0
+	}
+	if id := m.antigravitySuppressionOwner.Load(); id != 0 {
+		return id
+	}
+	candidate := NextAntigravitySuppressionOwnerID()
+	if m.antigravitySuppressionOwner.CompareAndSwap(0, candidate) {
+		return candidate
+	}
+	return m.antigravitySuppressionOwner.Load()
 }
 
 // SetResultPolicy sets an execution result policy invoked before in-memory quota mutations and persistence.
