@@ -1490,7 +1490,7 @@ func newAntigravityOAuthStatusErr(statusCode int, headers http.Header, body []by
 			}
 			if credentialTerminal {
 				sErr.credentialScoped = true
-				if reason != "ACCESS_TOKEN_EXPIRED" {
+				if reason != "ACCESS_TOKEN_EXPIRED" && reason != "VALIDATION_REQUIRED" { // homelab: a validation hold fails over
 					sErr.requestStop = true
 				}
 			}

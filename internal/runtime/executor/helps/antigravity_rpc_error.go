@@ -620,8 +620,13 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 		"AI_POLICY_SOFT_BLOCK_BANNER",
 		"AI_POLICY_SOFT_BLOCK_CLI":
 		return strings.Clone(upper), false, true
-	case "TOS_VIOLATION", "VALIDATION_REQUIRED":
+	case "TOS_VIOLATION":
 		return strings.Clone(upper), true, true
+	case "VALIDATION_REQUIRED":
+		// homelab: "Verify your account to continue" belongs to one account, not to the
+		// request: the credential is held until it is verified and the request fails over
+		// to another pool account (upstream stopped the request here).
+		return strings.Clone(upper), true, false
 	default:
 		return "", false, false
 	}
@@ -634,7 +639,8 @@ func classifyAntigravityPolicyReason(raw string) (reason string, credentialTermi
 //   - requestTerminal: terminate the request immediately without fanning out
 //     across healthy sibling credentials in the conductor
 //
-// TOS_VIOLATION is classified as both credentialTerminal and requestTerminal.
+// TOS_VIOLATION is classified as both credentialTerminal and requestTerminal;
+// VALIDATION_REQUIRED (homelab) only as credentialTerminal.
 func ParseAntigravityPolicyError(body []byte) (reason string, credentialTerminal bool, requestTerminal bool) {
 	bestPriority := -1
 	bestRequestTerminal := false

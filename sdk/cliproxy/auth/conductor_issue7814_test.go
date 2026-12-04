@@ -53,7 +53,7 @@ func TestManager_Issue7814_MarkResult_Non429CredentialScopeBlocksSiblingModels(t
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
-			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			"expired":       time.Now().Add(24 * time.Hour).Format(time.RFC3339), // homelab: outlives the validation hold
 		},
 	}
 	registry.GetGlobalRegistry().RegisterClient(cred.ID, "antigravity", []*registry.ModelInfo{
@@ -108,9 +108,14 @@ func TestManager_Issue7814_MarkResult_Non429CredentialScopeBlocksSiblingModels(t
 	if !proj.Suspended || proj.SuspendUntil.IsZero() {
 		t.Fatalf("clientModelProjectionForAuth(claude-sonnet-4-6) = %+v, want Suspended=true with SuspendUntil", proj)
 	}
-	afterExpiry := before.Add(31 * time.Minute)
+	// homelab: VALIDATION_REQUIRED holds the credential until verified, at the latest
+	// for antigravityValidationHoldTTL instead of 30m (antigravity_validation_hold.go).
+	if IsAuthAvailableForModel(snap, "claude-sonnet-4-6", before.Add(31*time.Minute)) {
+		t.Fatal("expected sibling claude-sonnet-4-6 still held after the generic 30m")
+	}
+	afterExpiry := before.Add(antigravityValidationHoldTTL + time.Minute)
 	if !IsAuthAvailableForModel(snap, "gemini-3-flash", afterExpiry) || !IsAuthAvailableForModel(snap, "claude-sonnet-4-6", afterExpiry) {
-		t.Fatal("expected both models available after 30m credential cooldown expires")
+		t.Fatal("expected both models available after the validation hold expires")
 	}
 
 	// Persisted cooldown state must preserve sibling blocking across restart.
@@ -124,7 +129,7 @@ func TestManager_Issue7814_MarkResult_Non429CredentialScopeBlocksSiblingModels(t
 		Metadata: map[string]any{
 			"access_token":  "tok-1",
 			"refresh_token": "ref-1",
-			"expired":       time.Now().Add(time.Hour).Format(time.RFC3339),
+			"expired":       time.Now().Add(24 * time.Hour).Format(time.RFC3339), // homelab: outlives the validation hold
 		},
 	}
 	if _, errReg := mgr2.Register(WithSkipPersist(ctx), cred2); errReg != nil {
@@ -162,7 +167,8 @@ func TestManager_Issue7814_Non429CredentialScopeDoesNotInheritModelLongCooldown(
 		Error:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: "model quota"},
 	})
 
-	// Credential-scoped 403 VALIDATION_REQUIRED (30m) on gemini-3-flash.
+	// Credential-scoped 403 (30m) on gemini-3-flash. homelab: not VALIDATION_REQUIRED,
+	// which is held for hours (antigravity_validation_hold_test.go).
 	before403 := time.Now()
 	mgr.MarkResult(ctx, Result{
 		AuthID:          cred.ID,
@@ -170,7 +176,7 @@ func TestManager_Issue7814_Non429CredentialScopeDoesNotInheritModelLongCooldown(
 		Model:           "gemini-3-flash",
 		Success:         false,
 		CredentialScope: true,
-		Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "VALIDATION_REQUIRED"},
+		Error:           &Error{HTTPStatus: http.StatusForbidden, Message: "PERMISSION_DENIED"},
 	})
 
 	snap, _ := mgr.GetByID(cred.ID)
@@ -763,7 +769,9 @@ func TestManager_Issue7814_RefreshClears401CredentialRetryAfterButPreserves403Va
 		}
 	})
 
-	t.Run("interleaved 401 then 403 VALIDATION_REQUIRED then refresh shrinks deadline to 403", func(t *testing.T) {
+	// homelab: a plain credential-scoped 403 stands in for VALIDATION_REQUIRED, which is
+	// held for hours (antigravity_validation_hold_test.go covers it across a refresh).
+	t.Run("interleaved 401 then credential 403 then refresh shrinks deadline to 403", func(t *testing.T) {
 		ctx := context.Background()
 		mgr := NewManager(nil, &RoundRobinSelector{}, nil)
 		mgr.RegisterExecutor(&issue7814RefreshExecutor{
@@ -824,7 +832,7 @@ func TestManager_Issue7814_RefreshClears401CredentialRetryAfterButPreserves403Va
 			CredentialScope: true,
 			AccessToken:     "tok-stale-401-then-403",
 			RefreshToken:    "ref-401-then-403",
-			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: `{"error":{"code":403,"details":[{"reason":"VALIDATION_REQUIRED"}]}}`},
+			Error:           &Error{HTTPStatus: http.StatusForbidden, Message: `{"error":{"code":403,"status":"PERMISSION_DENIED"}}`},
 		})
 
 		beforeRefresh, _ := mgr.GetByID(cred.ID)
@@ -1071,8 +1079,9 @@ func TestManager_Issue7814_CredentialQuotaPlusValidationRequiredSurvivesRestart(
 	if IsAuthAvailableForModel(restoredSnap, "gemini-3-flash", restoreAt) {
 		t.Fatalf("expected gemini-3-flash to stay blocked at +6m after restore: %+v", restoredSnap)
 	}
-	if !IsAuthAvailableForModel(restoredSnap, "claude-sonnet-4-6", before.Add(31*time.Minute)) {
-		t.Fatalf("expected sibling claude-sonnet-4-6 to recover at +31m after restore")
+	// homelab: the validation hold lasts antigravityValidationHoldTTL, not 30m.
+	if !IsAuthAvailableForModel(restoredSnap, "claude-sonnet-4-6", before.Add(antigravityValidationHoldTTL+time.Minute)) {
+		t.Fatalf("expected sibling claude-sonnet-4-6 to recover after the validation hold after restore")
 	}
 }
 

@@ -422,6 +422,9 @@ func (m *Manager) fetchAntigravityQuotaBuckets(ctx context.Context, auth *Auth, 
 	defer func() { _ = resp.Body.Close() }()
 	data, errRead := io.ReadAll(io.LimitReader(resp.Body, antigravityQuotaSummaryMaxBytes))
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		if resp.StatusCode == http.StatusForbidden && isAntigravityValidationRequiredError(&Error{HTTPStatus: resp.StatusCode, Message: string(data)}) {
+			return nil, antigravityQuotaValidationRequiredError{} // the body itself is never kept
+		}
 		return nil, antigravityQuotaStatusError(resp.StatusCode)
 	}
 	if errRead != nil {
@@ -442,6 +445,9 @@ func (e antigravityQuotaStatusError) StatusCode() int { return int(e) }
 // antigravityQuotaErrorCategory describes err for a log line without its text: executor
 // and token-endpoint errors carry upstream response bodies, which must never be logged.
 func antigravityQuotaErrorCategory(err error) string {
+	if errors.As(err, new(antigravityQuotaValidationRequiredError)) {
+		return "HTTP 403 VALIDATION_REQUIRED"
+	}
 	var withStatus interface{ StatusCode() int }
 	if errors.As(err, &withStatus) && withStatus.StatusCode() > 0 {
 		return fmt.Sprintf("HTTP %d", withStatus.StatusCode())
@@ -577,7 +583,8 @@ func (m *Manager) revalidateAntigravityQuotaCooldowns(ctx context.Context, setti
 
 // runAntigravityQuotaRevalidate is the worker started with the auto-refresh loop; it stops
 // with the same context. Each tick runs the quota reserve pass (when on, or to lift its
-// holds after it was turned off) and, when due, the revalidation pass. Config is re-read
+// holds after it was turned off), the validation-hold pass (always) and, when due, the
+// revalidation pass. Config is re-read
 // every tick, so enabling, disabling or changing a setting takes effect within one tick.
 func (m *Manager) runAntigravityQuotaRevalidate(ctx context.Context) {
 	m.runAntigravityQuotaRevalidateEvery(ctx, antigravityQuotaRevalidateTick)
@@ -618,6 +625,7 @@ func (m *Manager) runAntigravityQuotaRevalidateEvery(ctx context.Context, tick t
 			m.antigravityQuotaRevalidateMu.Unlock()
 		}
 		m.runAntigravityQuotaReservePass(ctx, reserve)
+		m.runAntigravityValidationHoldPass(ctx, reserve)
 		if settings.interval <= 0 {
 			lastRun = time.Time{}
 			continue

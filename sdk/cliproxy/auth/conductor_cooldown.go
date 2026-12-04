@@ -1979,6 +1979,14 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 								state.NextRetryAfter = time.Time{}
 							} else {
 								next := now.Add(30 * time.Minute)
+								if antigravityValidationHoldFor(auth, result.Error) {
+									// homelab: held until verified (antigravity_validation_hold.go).
+									next = now.Add(antigravityValidationHoldTTL)
+									state.StatusMessage = antigravityValidationHoldStatus
+									if !wasTerminalUnauthorized {
+										auth.StatusMessage = antigravityValidationHoldStatus
+									}
+								}
 								state.NextRetryAfter = next
 							}
 						case 404:
@@ -4943,6 +4951,10 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 			auth.StatusMessage = "payment_required"
 			if disableCooling {
 				auth.NextRetryAfter = time.Time{}
+			} else if antigravityValidationHoldFor(auth, resultErr) {
+				// homelab: held until verified (antigravity_validation_hold.go).
+				auth.StatusMessage = antigravityValidationHoldStatus
+				auth.NextRetryAfter = now.Add(antigravityValidationHoldTTL)
 			} else {
 				auth.NextRetryAfter = now.Add(30 * time.Minute)
 			}

@@ -596,8 +596,9 @@ func TestAntigravityExplicitDenialBeatsGenericReasonsInEitherOrder(t *testing.T)
 		}
 	}
 	body := []byte(`{"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}`)
-	if got, credential, request := ParseAntigravityPolicyError(body); got != "VALIDATION_REQUIRED" || !credential || !request {
-		t.Fatalf("validation policy = (%q,%v,%v), want VALIDATION_REQUIRED/true/true", got, credential, request)
+	// homelab: held per account and failed over, never a request stop.
+	if got, credential, request := ParseAntigravityPolicyError(body); got != "VALIDATION_REQUIRED" || !credential || request {
+		t.Fatalf("validation policy = (%q,%v,%v), want VALIDATION_REQUIRED/true/false", got, credential, request)
 	}
 }
 

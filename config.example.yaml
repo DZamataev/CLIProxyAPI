@@ -1358,6 +1358,10 @@ oauth:
       # quota-reserve-interval: "30m"     # optional: longest gap between quota checks of a busy account (default 30m, minimum 15m)
       # quota-reset-feed: ""               # optional: JSON feed of announced quota resets, polled every 15m (e.g.
                                           # "https://resetgemini.com/data/resets.json"); a reset lifts reserve holds at once
+      # (no key) An account answered with 403 VALIDATION_REQUIRED ("Verify your account") is held, all models, with status
+      #   "validation_required" (the request fails over to another account). Independent of the quota-* keys, its quota
+      #   summary is checked every 30 min (within the 15 min per-account budget); an answer lifts the hold, so verifying the
+      #   account in a browser is enough. Without such a check (Home mode) the hold runs out after 6h.
       # account-import-key: ""            # optional: enables the page /antigravity/add to add an account by its refresh token;
                                           # the page asks for this key (bcrypt hash or plain text; empty = page disabled)
       # aicode-endpoint-mode: "v1internal" # optional: upstream inference protocol ("v1internal" | "auto" | "v1alpha")

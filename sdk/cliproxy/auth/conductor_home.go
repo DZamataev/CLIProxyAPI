@@ -2033,6 +2033,11 @@ func isAntigravityTerminalPolicyStopError(provider string, err error) bool {
 	if !isAntigravityProvider(provider) || err == nil || isCloudflareChallengeError(err) {
 		return false
 	}
+	// homelab: 403 VALIDATION_REQUIRED is held per account (antigravity_validation_hold.go)
+	// and the request fails over; TOS_VIOLATION was classified as a stop above.
+	if isAntigravityValidationRequiredError(err) {
+		return false
+	}
 	// Keep explicit upstream denials terminal without classifying an ordinary
 	// timeout, capacity error, or short rate limit as an account refusal.
 	status := statusCodeFromError(err)
@@ -2705,7 +2710,8 @@ func shouldAttemptAntigravityCreditsFallbackForProvider(m *Manager, provider str
 		IsTerminalAuthError(lastErr) ||
 		isTransientRateLimitError(lastErr) ||
 		isAntigravityTerminalPolicyStopError(effectiveProvider, lastErr) ||
-		isAntigravityQuotaExhausted429(effectiveProvider, lastErr) {
+		isAntigravityQuotaExhausted429(effectiveProvider, lastErr) ||
+		isAntigravityValidationRequiredError(lastErr) { // homelab: the credits lane cannot verify an account
 		return false
 	}
 	status := statusCodeFromError(lastErr)

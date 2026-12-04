@@ -1040,6 +1040,8 @@ func TestAntigravityCreditsExecute_ExplicitRequestStopBeatsContinueRule(t *testi
 	}
 }
 
+// homelab: VALIDATION_REQUIRED belongs to one account, so it fails over to the next
+// candidate (upstream stopped the request); the other 403 refusals still stop.
 func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *testing.T) {
 	const model = "claude-sonnet-4-6"
 
@@ -1083,8 +1085,8 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 				if !errors.Is(errRun, tc.err) {
 					t.Fatalf("error = %v, want original challenge %v", errRun, tc.err)
 				}
-				if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
-					t.Fatalf("creditsCalls = %v, want [%s] (bare VALIDATION_REQUIRED must stop without rules)", calls, authIDs[0])
+				if calls := exec.CreditsCalls(); len(calls) != len(authIDs) {
+					t.Fatalf("creditsCalls = %v, want every account %v (VALIDATION_REQUIRED fails over)", calls, authIDs)
 				}
 			})
 		}
@@ -1173,7 +1175,7 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 			}
 		})
 
-		t.Run(mode+"/validation_required_beats_continue_rule", func(t *testing.T) {
+		t.Run(mode+"/validation_required_fails_over_with_continue_rule", func(t *testing.T) {
 			cfg := &internalconfig.Config{
 				OAuthRequestScopedErrors: map[string][]internalconfig.RequestScopedErrorRule{
 					"antigravity": {
@@ -1210,11 +1212,11 @@ func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *te
 			} else {
 				_, errRun = manager.Execute(ctx, []string{"antigravity"}, req, cliproxyexecutor.Options{})
 			}
-			if statusCodeFromError(errRun) != http.StatusForbidden || errRun.Error() != "VALIDATION_REQUIRED" {
-				t.Errorf("error = %v, want original forbidden response", errRun)
+			if errRun != nil {
+				t.Errorf("error = %v, want the next account to serve", errRun)
 			}
-			if calls := exec.CreditsCalls(); len(calls) != 1 || calls[0] != authIDs[0] {
-				t.Errorf("credits calls = %v, want [%s]", calls, authIDs[0])
+			if calls := exec.CreditsCalls(); len(calls) != 2 || calls[0] != authIDs[0] || calls[1] != authIDs[1] {
+				t.Errorf("credits calls = %v, want %v", calls, authIDs)
 			}
 			if calls := exec.NormalCalls(); len(calls) != 0 {
 				t.Errorf("calls without billing authorization = %v, want none", calls)

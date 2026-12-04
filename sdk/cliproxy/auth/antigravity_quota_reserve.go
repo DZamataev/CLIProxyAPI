@@ -145,6 +145,13 @@ type antigravityQuotaRecord struct {
 	holds                map[string]antigravityReserveHold // ModelStates key → the hold as committed
 	heldFamilies         map[string]bool                   // families with a logged hold start
 	missingProjectWarned bool
+	// lastFetchOutcome is the result of the call that took the slot at lastFetchAt (valid
+	// once inFlight is nil); the validation hold reads it (antigravity_validation_hold.go).
+	lastFetchOutcome antigravityQuotaFetchOutcome
+	// validationHeld: a validation hold of this auth was seen (and its start logged);
+	// validationCheckedAt: when the validation hold last tried a check of its own.
+	validationHeld      bool
+	validationCheckedAt time.Time
 }
 
 func authServedCount(auth *Auth) int64 { return auth.Success + auth.Failed }
@@ -283,9 +290,13 @@ func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, ident
 	record.inFlight = nil
 	close(done)
 	stored := false
+	record.lastFetchOutcome = antigravityQuotaFetchFailed
 	if errFetch != nil {
 		// A failed fetch spends the slot and waits a full interval, never just the floor.
 		record.nextDueAt = record.lastFetchAt.Add(antigravityQuotaCheckInterval(reserve))
+		if isAntigravityValidationRequiredError(errFetch) {
+			record.lastFetchOutcome = antigravityQuotaFetchValidationRequired
+		}
 	}
 	live := m.auths[authID]
 	if errFetch == nil && live != nil && m.antigravityQuotaRecords[authID] == record && antigravityQuotaIdentityOf(live) == fetchIdentity && record.identity == fetchIdentity {
@@ -299,6 +310,7 @@ func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, ident
 		record.served = authServedCount(live) > slotMark
 		record.servedMark = slotMark
 		record.nextDueAt = record.lastFetchAt.Add(antigravityQuotaNextCheckDelay(fetched, record.rates, reserve))
+		record.lastFetchOutcome = antigravityQuotaFetchOK
 		stored = true
 	}
 	m.antigravityQuotaMu.Unlock()
