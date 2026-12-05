@@ -299,7 +299,13 @@ func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, ident
 		}
 	}
 	live := m.auths[authID]
+	var refilled []antigravityQuotaRefill
+	rechecked := 0
 	if errFetch == nil && live != nil && m.antigravityQuotaRecords[authID] == record && antigravityQuotaIdentityOf(live) == fetchIdentity && record.identity == fetchIdentity {
+		if previous := record.summary; previous != nil && previous.identity == fetchIdentity {
+			refilled = antigravityQuotaEarlyRefills(previous, fetched)
+			rechecked = m.markHoldsStaleAfterRefillLocked(record, refilled, fetched.fetchedAt)
+		}
 		if record.summaryStale {
 			record.rates = nil // a reset or a takeover in between: no burn rate across it
 		} else {
@@ -324,7 +330,76 @@ func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, ident
 		log.Debugf("antigravity quota %s: %s: registration or project changed during the quota check, result dropped", caller, identity)
 		return nil
 	}
+	for _, refill := range refilled {
+		log.Infof("antigravity quota %s: %s: %s refilled before its reset time (%.0f%% → %.0f%%), looks like a quota reset at Google; %d held account(s) will be checked afresh",
+			caller, identity, refill.bucketID, refill.before*100, refill.after*100, rechecked)
+	}
 	return fetched
+}
+
+// antigravityQuotaRefillMinRise is how much a bucket must gain before its own reset time
+// to count as an early (unannounced) quota reset at Google.
+const antigravityQuotaRefillMinRise = 0.5
+
+type antigravityQuotaRefill struct {
+	bucketID, family string
+	before, after    float64
+}
+
+// antigravityQuotaEarlyRefills finds the buckets that refilled between two summaries of one
+// account although the previous window had not reached its reset time yet: Google reset
+// the quota out of schedule (2026-12-05: the feed never announced it and the other held
+// accounts sat until their hourly recheck).
+func antigravityQuotaEarlyRefills(previous, current *antigravityQuotaSnapshot) []antigravityQuotaRefill {
+	before := make(map[string]antigravityQuotaBucketState, len(previous.buckets))
+	for _, bucket := range previous.buckets {
+		before[bucket.bucketID] = bucket
+	}
+	var refills []antigravityQuotaRefill
+	for _, bucket := range current.buckets {
+		prev, ok := before[bucket.bucketID]
+		if !ok || bucket.disabled || prev.disabled || prev.resetTime.IsZero() || !prev.resetTime.After(current.fetchedAt) {
+			continue
+		}
+		if bucket.fraction-prev.fraction < antigravityQuotaRefillMinRise {
+			continue
+		}
+		refills = append(refills, antigravityQuotaRefill{bucketID: bucket.bucketID, family: bucket.family, before: prev.fraction, after: bucket.fraction})
+	}
+	return refills
+}
+
+// markHoldsStaleAfterRefillLocked makes every other account holding a reserve hold of a
+// refilled family due for a fresh check now: its summary predates the reset and says
+// nothing any more. Holds are not lifted on this word; the fresh summary decides (the fetch
+// budget still applies). It returns the number of accounts marked. Caller holds
+// m.antigravityQuotaMu.
+func (m *Manager) markHoldsStaleAfterRefillLocked(source *antigravityQuotaRecord, refills []antigravityQuotaRefill, fetchedAt time.Time) int {
+	if len(refills) == 0 {
+		return 0
+	}
+	families := make(map[string]bool, len(refills))
+	for _, refill := range refills {
+		families[refill.family] = true
+	}
+	marked := 0
+	for _, record := range m.antigravityQuotaRecords {
+		if record == source || (record.summary != nil && !record.summary.fetchedAt.Before(fetchedAt)) {
+			continue
+		}
+		held := false
+		for _, hold := range record.holds {
+			held = held || families[hold.family]
+		}
+		if !held {
+			continue
+		}
+		record.summaryStale = true
+		record.rates = nil
+		record.nextDueAt = time.Time{} // due in this very pass, not only from its fetch time on
+		marked++
+	}
+	return marked
 }
 
 // antigravityQuotaBurnRates learns, per bucket, the fraction burned per second between two

@@ -374,3 +374,68 @@ func TestAntigravityQuotaFetchSendsHubUserAgent(t *testing.T) {
 		t.Fatalf("quota fetch User-Agent = %q, want the antigravity/hub/ identity", exec.userAgents)
 	}
 }
+
+// 2026-12-05: Google reset the Gemini quota without an announcement in the feed. One held
+// account saw it at its hourly recheck (1% → 100%), the other kept its hold until its own.
+func TestAntigravityQuotaReserve_EarlyRefillRechecksOtherHolds(t *testing.T) {
+	reset := time.Now().Add(72 * time.Hour)
+	manager, _, server := newAGReserveManager(t, agSummary(agBucket("gemini-weekly", 0.01, reset), agBucket("3p-weekly", 0.01, reset)))
+	const first, second, key, claude = "ag-refill-a", "ag-refill-b", "gemini-4-neon-xhigh", "claude-opus-5-5-high"
+	registerAGReserveAuth(t, manager, first, []string{key, claude}, nil)
+	registerAGReserveAuth(t, manager, second, []string{key, claude}, nil)
+	for _, id := range []string{first, second} {
+		agReserveMakeDue(manager, id)
+	}
+	manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+	for _, id := range []string{first, second} {
+		if !agReserveHeld(t, manager, id, key) || !agReserveHeld(t, manager, id, claude) {
+			t.Fatalf("%s: no holds at 1%%", id)
+		}
+	}
+
+	// Gemini refills at Google; 3p does not. Only the first account is due (its hourly
+	// recheck); the second checked 20 minutes ago.
+	server.body.Store(agSummary(agBucket("gemini-weekly", 1, time.Now().Add(7*24*time.Hour)), agBucket("3p-weekly", 0.01, reset)))
+	now := time.Now()
+	manager.antigravityQuotaMu.Lock()
+	manager.antigravityQuotaRecords[first].lastFetchAt = now.Add(-antigravityReserveHoldRecheck - time.Second)
+	manager.antigravityQuotaRecords[second].lastFetchAt = now.Add(-20 * time.Minute)
+	for _, id := range []string{first, second} {
+		manager.antigravityQuotaRecords[id].nextDueAt = now.Add(time.Hour)
+		manager.antigravityQuotaRecords[id].served = false
+	}
+	manager.antigravityQuotaMu.Unlock()
+	calls := server.calls.Load()
+	manager.runAntigravityQuotaReservePass(context.Background(), agReserveSettings)
+
+	if got := server.calls.Load() - calls; got != 2 {
+		t.Fatalf("Google asked %d times, want 2 (the due account, then the held one)", got)
+	}
+	for _, id := range []string{first, second} {
+		if agReserveHeld(t, manager, id, key) {
+			t.Fatalf("%s: gemini hold not lifted after the early refill", id)
+		}
+		if !agReserveHeld(t, manager, id, claude) {
+			t.Fatalf("%s: 3p hold lifted although 3p did not refill", id)
+		}
+	}
+}
+
+func TestAntigravityQuotaEarlyRefills(t *testing.T) {
+	now := time.Now()
+	later := now.Add(48 * time.Hour)
+	previous := &antigravityQuotaSnapshot{fetchedAt: now.Add(-time.Hour), buckets: []antigravityQuotaBucketState{
+		{bucketID: "gemini-weekly", family: "gemini", fraction: 0.01, resetTime: later},
+		{bucketID: "gemini-5h", family: "gemini", fraction: 0.0, resetTime: now.Add(-time.Minute)}, // window ran out: a normal reset
+		{bucketID: "3p-weekly", family: "3p", fraction: 0.6, resetTime: later},
+	}}
+	current := &antigravityQuotaSnapshot{fetchedAt: now, buckets: []antigravityQuotaBucketState{
+		{bucketID: "gemini-weekly", family: "gemini", fraction: 1, resetTime: now.Add(7 * 24 * time.Hour)},
+		{bucketID: "gemini-5h", family: "gemini", fraction: 1, resetTime: now.Add(5 * time.Hour)},
+		{bucketID: "3p-weekly", family: "3p", fraction: 0.9, resetTime: later}, // rise below the threshold
+	}}
+	refills := antigravityQuotaEarlyRefills(previous, current)
+	if len(refills) != 1 || refills[0].bucketID != "gemini-weekly" {
+		t.Fatalf("refills = %+v, want only gemini-weekly", refills)
+	}
+}
