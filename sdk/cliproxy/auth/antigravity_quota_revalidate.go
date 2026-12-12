@@ -510,8 +510,8 @@ func (m *Manager) revalidateAntigravityAuthQuota(ctx context.Context, authID str
 		want := fence.models[key]
 		family := antigravityQuotaModelFamily(key)
 		left, present := families[family]
-		// A cached summary says nothing about a cooldown recorded after it was fetched.
-		if present && left > threshold && want.updatedAt.Before(snapshot.fetchedAt) {
+		// A summary can only release cooldowns that were recorded before its request started.
+		if present && left > threshold && want.updatedAt.Before(snapshot.startedAt) {
 			toRelease = append(toRelease, key)
 			continue
 		}

@@ -102,6 +102,7 @@ func antigravityQuotaIdentityOf(auth *Auth) antigravityQuotaIdentity {
 // antigravityQuotaSnapshot is one detailed summary as fetched.
 type antigravityQuotaSnapshot struct {
 	identity  antigravityQuotaIdentity
+	startedAt time.Time
 	fetchedAt time.Time
 	buckets   []antigravityQuotaBucketState
 }
@@ -274,19 +275,20 @@ func (m *Manager) antigravityQuotaSnapshotFor(ctx context.Context, authID string
 		// identity the result is fenced with belong together.
 		done := make(chan struct{})
 		record.inFlight = done
-		record.lastFetchAt = now
+		record.lastFetchAt = time.Now()
 		slotMark := authServedCount(auth)
-		fetchIdentity := record.identity
+		fetched := &antigravityQuotaSnapshot{identity: record.identity, startedAt: record.lastFetchAt}
 		snapshotAuth := auth.Clone()
 		m.antigravityQuotaMu.Unlock()
 		m.mu.RUnlock()
-		return m.finishAntigravityQuotaFetch(authCtx, authID, identity, record, done, slotMark, fetchIdentity, snapshotAuth, reserve, caller)
+		return m.finishAntigravityQuotaFetch(authCtx, authID, identity, record, done, slotMark, fetched, snapshotAuth, reserve, caller)
 	}
 }
 
-func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, identity string, record *antigravityQuotaRecord, done chan struct{}, slotMark int64, fetchIdentity antigravityQuotaIdentity, snapshotAuth *Auth, reserve antigravityQuotaReserveSettings, caller string) *antigravityQuotaSnapshot {
-	buckets, errFetch := m.fetchAntigravityQuotaBuckets(ctx, snapshotAuth, fetchIdentity.projectID)
-	fetched := &antigravityQuotaSnapshot{identity: fetchIdentity, fetchedAt: time.Now(), buckets: buckets}
+func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, identity string, record *antigravityQuotaRecord, done chan struct{}, slotMark int64, fetched *antigravityQuotaSnapshot, snapshotAuth *Auth, reserve antigravityQuotaReserveSettings, caller string) *antigravityQuotaSnapshot {
+	buckets, errFetch := m.fetchAntigravityQuotaBuckets(ctx, snapshotAuth, fetched.identity.projectID)
+	fetched.buckets = buckets
+	fetched.fetchedAt = time.Now()
 
 	m.mu.RLock()
 	m.antigravityQuotaMu.Lock()
@@ -304,8 +306,8 @@ func (m *Manager) finishAntigravityQuotaFetch(ctx context.Context, authID, ident
 	live := m.auths[authID]
 	var refilled []antigravityQuotaRefill
 	rechecked := 0
-	if errFetch == nil && live != nil && m.antigravityQuotaRecords[authID] == record && antigravityQuotaIdentityOf(live) == fetchIdentity && record.identity == fetchIdentity {
-		if previous := record.summary; previous != nil && previous.identity == fetchIdentity {
+	if errFetch == nil && live != nil && m.antigravityQuotaRecords[authID] == record && antigravityQuotaIdentityOf(live) == fetched.identity && record.identity == fetched.identity {
+		if previous := record.summary; previous != nil && previous.identity == fetched.identity {
 			refilled = antigravityQuotaEarlyRefills(previous, fetched)
 			rechecked = m.markHoldsStaleAfterRefillLocked(record, refilled, fetched.fetchedAt)
 		}

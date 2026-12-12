@@ -629,6 +629,26 @@ func TestReleaseModelQuotaCooldowns_FenceAborts(t *testing.T) {
 	}
 }
 
+func TestAntigravityQuotaRevalidate_KeepsCooldownRecordedDuringFetch(t *testing.T) {
+	const id, newer, unchanged = "ag-quota-in-flight", "gemini-4-neon-xhigh", "gemini-4-neon-high"
+	var manager *Manager
+	manager, exec := newAGQuotaTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		agStrikeResult(manager, id, newer, http.StatusTooManyRequests, agStrikeQuota, 2*time.Hour, nil)
+		agQuotaSummaryHandler(agQuotaSummaryGeminiOK)(w, r)
+	})
+	registerAGQuotaAuth(t, manager, agQuotaAuth(id, map[string]*ModelState{
+		newer: agQuotaCooldown(time.Hour), unchanged: agQuotaCooldown(time.Hour),
+	}))
+	manager.revalidateAntigravityQuotaCooldowns(context.Background(), agQuotaTestSettings)
+	assertAGQuotaCooled(t, manager, id, newer)
+	assertAGQuotaReleased(t, manager, id, unchanged)
+	manager.revalidateAntigravityQuotaCooldowns(context.Background(), agQuotaTestSettings)
+	assertAGQuotaCooled(t, manager, id, newer)
+	if calls := exec.callCount(); calls != 1 {
+		t.Fatalf("summary calls = %d, want one shared observation", calls)
+	}
+}
+
 // agQuotaMemoryStore is a CooldownStateStore whose Load returns what was last saved.
 type agQuotaMemoryStore struct {
 	mu      sync.Mutex
