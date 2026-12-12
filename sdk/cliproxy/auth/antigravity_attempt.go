@@ -110,8 +110,10 @@ func CheckAntigravityDirectCreditsModel(ctx context.Context, auth *Auth, model s
 }
 
 func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model string, now time.Time, useCredits, directCredits bool) error {
+	var manager *Manager
 	if ctx != nil && auth != nil {
 		if m, ok := ctx.Value(antigravityModelStateContextKey{}).(*Manager); ok {
+			manager = m
 			m.mu.RLock()
 			defer m.mu.RUnlock()
 			// The source model's scheduler shard may have an older copy of the
@@ -123,6 +125,11 @@ func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model strin
 				auth = current
 			}
 		}
+	}
+	// homelab: a pair inside its strike-breaker window gets no paid credits (D3).
+	if (useCredits || directCredits) && manager.antigravityStrikeBreakerActiveForModel(auth, model, now) {
+		recordAntigravityAttemptedModel(ctx, auth.ID, model)
+		return &Error{Message: "selected Antigravity model is held by the strike breaker", HTTPStatus: http.StatusTooManyRequests}
 	}
 	if state := existingModelState(auth, model); state != nil {
 		blocked, _, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)

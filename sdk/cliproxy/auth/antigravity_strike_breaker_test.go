@@ -364,3 +364,53 @@ func TestAntigravityStrikeBreakerStaleSuccessKeepsSeries(t *testing.T) {
 		t.Fatal("a newer dispatch's success did not clear the series")
 	}
 }
+
+// Review T2-R1-3 (D3): a tripped pair gets no paid credits for the breaker window, even
+// after a late in-flight rate-limit 429 replaced its quota error with a credits-eligible
+// one; a sibling that opened the lane with a capacity 503 still gets them.
+func TestAntigravityStrikeBreakerTrippedPairGetsNoCredits(t *testing.T) {
+	const model = "claude-sonnet-4-6" // family 3p
+	const tripped, sibling = "ag-strike-credits-a", "ag-strike-credits-b"
+	previousBudget := antigravityQuotaFetchBudget
+	antigravityQuotaFetchBudget = 0
+	t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
+	manager, _ := newAGQuotaTestManager(t, agQuotaSummaryHandler(`{"groups":[{"buckets":[{"bucketId":"3p-weekly","remainingFraction":0.9},{"bucketId":"gemini-weekly","remainingFraction":0.9}]}]}`))
+	manager.SetConfig(&internalconfig.Config{
+		QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+		Antigravity:   internalconfig.AntigravityConfig{QuotaRevalidateInterval: "15m", QuotaRevalidateMinCooldown: "0"},
+	})
+	for _, id := range []string{tripped, sibling} {
+		registerAGReserveAuth(t, manager, id, []string{model}, nil)
+		SetAntigravityCreditsHint(id, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: time.Now()})
+		cid := id
+		t.Cleanup(func() { SetAntigravityCreditsHint(cid, AntigravityCreditsHint{}) })
+	}
+	agStrikeSummary(t, manager, tripped)
+	inFlight := manager.nextExecutionSeq()
+	for i := 0; i < antigravityStrikeLimit; i++ {
+		agStrikeResult(manager, tripped, model, http.StatusTooManyRequests, agStrikeQuota, time.Minute, nil)
+	}
+	if state, _ := agStrikeState(manager, tripped, model); !state.breakerUntil.After(time.Now()) {
+		t.Fatal("fixture: breaker did not trip")
+	}
+	rateLimit := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota).","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
+	agStrikeResult(manager, tripped, model, http.StatusTooManyRequests, rateLimit, 5*time.Minute, func(r *Result) { r.ExecutionSeq = inFlight })
+	agStrikeResult(manager, sibling, model, http.StatusServiceUnavailable, `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, 5*time.Second, nil)
+
+	candidates, errCandidates := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), model, cliproxyexecutor.Options{})
+	if errCandidates != nil {
+		t.Fatal(errCandidates)
+	}
+	var ids []string
+	for _, c := range candidates {
+		ids = append(ids, c.auth.ID)
+	}
+	if len(ids) != 1 || ids[0] != sibling {
+		t.Fatalf("credits candidates = %v, want only the capacity sibling", ids)
+	}
+	auth, _ := manager.GetByID(tripped)
+	ctx := manager.withAntigravityModelState(context.Background(), auth)
+	if CheckAntigravityDirectCreditsModel(ctx, auth, model, time.Now()) == nil || CheckAntigravityTargetModel(ctx, auth, model, time.Now(), true) == nil {
+		t.Fatal("live paid admission accepted the tripped pair")
+	}
+}

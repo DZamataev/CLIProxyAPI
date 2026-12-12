@@ -194,3 +194,30 @@ func (m *Manager) antigravityStrikeBreakerActiveLocked(auth *Auth, key string, n
 	state := record.strikes[key]
 	return state != nil && state.credentialVersion == auth.CredentialVersion && state.breakerUntil.After(now)
 }
+
+// antigravityStrikeBreakerActiveForModel reports whether the breaker window of auth's state
+// for model is active (the ModelStates key matched like existingModelState does). Per D3 a
+// tripped pair is quota exhaustion evidence, so the paid credits admission refuses it for
+// the window even after a later non-strike error replaced its LastError. Caller holds no
+// lock or m.mu, never antigravityQuotaMu.
+func (m *Manager) antigravityStrikeBreakerActiveForModel(auth *Auth, model string, now time.Time) bool {
+	if m == nil || auth == nil {
+		return false
+	}
+	key, lookup := canonicalModelKey(model), canonicalModelLookupKey(model)
+	m.antigravityQuotaMu.Lock()
+	defer m.antigravityQuotaMu.Unlock()
+	record := m.antigravityQuotaRecords[auth.ID]
+	if record == nil || record.identity != antigravityQuotaIdentityOf(auth) {
+		return false
+	}
+	for stateKey, state := range record.strikes {
+		if state == nil || state.credentialVersion != auth.CredentialVersion || !state.breakerUntil.After(now) {
+			continue
+		}
+		if stateKey == key || (lookup != "" && modelStateLookupKey(auth, stateKey) == lookup) {
+			return true
+		}
+	}
+	return false
+}
