@@ -2439,6 +2439,14 @@ func isAntigravityQuotaExhausted429(provider string, err error) bool {
 		!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower)
 }
 
+// isAntigravityOwnCreditsQuota429 reports whether an attempted account's own 429 admits it
+// to the paid credits lane (homelab: never a quota exhaustion). Since v8.1.23 upstream
+// admits credits per account after a multi-account failover, so the request-level gate in
+// shouldAttemptAntigravityCreditsFallbackForProvider alone no longer keeps credits closed.
+func isAntigravityOwnCreditsQuota429(err error, retryAfter *time.Duration) bool {
+	return isAntigravityCreditsQuota429(err, retryAfter) && !isAntigravityQuotaExhausted429("antigravity", err)
+}
+
 // IsAntigravityValidationRequiredError reports whether err is a 403 VALIDATION_REQUIRED challenge.
 func IsAntigravityValidationRequiredError(err error) bool {
 	return isAntigravityValidationRequiredError(err)
@@ -3056,7 +3064,7 @@ func isAntigravityCreditsEligibleAttemptError(err error) bool {
 		if errors.As(err, &cooldownErr) && cooldownErr != nil {
 			retryAfter = retryAfterFromError(cooldownErr.Unwrap())
 		}
-		return isAntigravityCreditsQuota429(err, retryAfter)
+		return isAntigravityOwnCreditsQuota429(err, retryAfter)
 	case http.StatusServiceUnavailable:
 		return isAntigravityCreditsCapacity503(err)
 	default:

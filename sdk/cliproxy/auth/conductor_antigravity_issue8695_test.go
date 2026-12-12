@@ -72,10 +72,26 @@ func TestIssue8695_AntigravityQuota429And402NotTerminalPolicyStop(t *testing.T) 
 			if isAntigravityTerminalPolicyStopError("antigravity", tc.err) {
 				t.Fatalf("isAntigravityTerminalPolicyStopError(%s) = true, want false", tc.name)
 			}
-			if !shouldAttemptAntigravityCreditsFallbackForProvider(manager, "antigravity", tc.err, []string{"antigravity"}) {
-				t.Fatalf("shouldAttemptAntigravityCreditsFallbackForProvider(%s) = false, want true", tc.name)
+			// homelab: the request fails over on a quota-exhausted 429 too, but the paid
+			// credits lane stays closed for it (upstream opens it); only the 402 keeps it.
+			wantCredits := tc.name == "http_402_payment_required"
+			if got := shouldAttemptAntigravityCreditsFallbackForProvider(manager, "antigravity", tc.err, []string{"antigravity"}); got != wantCredits {
+				t.Fatalf("shouldAttemptAntigravityCreditsFallbackForProvider(%s) = %v, want %v", tc.name, got, wantCredits)
 			}
 		})
+	}
+
+	// homelab: 403 VALIDATION_REQUIRED holds the account and fails the request over
+	// (antigravity_validation_hold.go); it never opens the credits lane.
+	validationRequired := &Error{
+		HTTPStatus: http.StatusForbidden,
+		Message:    `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Validation required","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`,
+	}
+	if isAntigravityTerminalPolicyStopError("antigravity", validationRequired) {
+		t.Fatal("isAntigravityTerminalPolicyStopError(http_403_validation_required) = true, want false (fails over)")
+	}
+	if shouldAttemptAntigravityCreditsFallbackForProvider(manager, "antigravity", validationRequired, []string{"antigravity"}) {
+		t.Fatal("shouldAttemptAntigravityCreditsFallbackForProvider(http_403_validation_required) = true, want false")
 	}
 
 	terminalCases := []struct {
@@ -87,13 +103,6 @@ func TestIssue8695_AntigravityQuota429And402NotTerminalPolicyStop(t *testing.T) 
 			err: &Error{
 				HTTPStatus: http.StatusForbidden,
 				Message:    `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Terms of service violation","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"TOS_VIOLATION"}]}}`,
-			},
-		},
-		{
-			name: "http_403_validation_required",
-			err: &Error{
-				HTTPStatus: http.StatusForbidden,
-				Message:    `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Validation required","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`,
 			},
 		},
 		{
@@ -258,7 +267,9 @@ func TestIssue8695_AntigravityCreditsFallbackReachableAfterQuota429AndCreditsLoo
 		if stream {
 			mode = "stream"
 		}
-		t.Run("multi_account_quota_429_falls_back_to_credits/"+mode, func(t *testing.T) {
+		// homelab: every account fails over on its quota-exhausted 429, but the paid credits
+		// lane stays closed for a quota exhaustion (upstream opens it here).
+		t.Run("multi_account_quota_429_fails_over_without_credits/"+mode, func(t *testing.T) {
 			model := "claude-sonnet-4-6-issue8695-credits-multi-" + mode
 			authAID := "ag-8695-cm-a-" + mode
 			authBID := "ag-8695-cm-b-" + mode
@@ -337,8 +348,8 @@ func TestIssue8695_AntigravityCreditsFallbackReachableAfterQuota429AndCreditsLoo
 				payload = resp.Payload
 			}
 
-			if errRun != nil || string(payload) != "ok-credits-b" {
-				t.Fatalf("result = (%q, %v), want ok-credits-b via credits fallback", string(payload), errRun)
+			if len(payload) != 0 || statusCodeFromError(errRun) != http.StatusTooManyRequests {
+				t.Fatalf("result = (%q, %v), want the 429 of the last exhausted account", string(payload), errRun)
 			}
 			mu.Lock()
 			gotCalls := append([]string(nil), calls...)
@@ -346,8 +357,6 @@ func TestIssue8695_AntigravityCreditsFallbackReachableAfterQuota429AndCreditsLoo
 			wantCalls := []string{
 				authAID + ":credits=false",
 				authBID + ":credits=false",
-				authAID + ":credits=true",
-				authBID + ":credits=true",
 			}
 			if len(gotCalls) != len(wantCalls) {
 				t.Fatalf("calls = %v, want %v", gotCalls, wantCalls)
@@ -732,8 +741,10 @@ func TestIssue8695_CreditsFallbackExcludesCredentialQuotaAndForcedCooldownWithou
 				mu.Lock()
 				gotCalls := append([]string(nil), calls...)
 				mu.Unlock()
-				wantCalls := []string{authAID + ":credits=false", authAID + ":credits=true"}
-				if len(gotCalls) != len(wantCalls) || gotCalls[0] != wantCalls[0] || gotCalls[1] != wantCalls[1] {
+				// homelab: A's quota-exhausted 429 does not open the paid credits lane, so A is
+				// not retried with credits either (upstream: [A:false A:true]).
+				wantCalls := []string{authAID + ":credits=false"}
+				if len(gotCalls) != len(wantCalls) || gotCalls[0] != wantCalls[0] {
 					t.Fatalf("calls = %v, want %v (locked-out B must never be called)", gotCalls, wantCalls)
 				}
 			})

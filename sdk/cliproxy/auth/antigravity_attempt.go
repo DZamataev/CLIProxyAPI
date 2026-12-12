@@ -315,6 +315,10 @@ func antigravityCreditsStateHasActiveBypassableCooldown(auth *Auth, state *Model
 	if state == nil {
 		return false
 	}
+	// homelab: a quota exhaustion never admits a sibling to the paid credits lane.
+	if state.LastError != nil && isAntigravityQuotaExhausted429("antigravity", state.LastError) {
+		return false
+	}
 	blocked, _, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
 	if !blocked || next.IsZero() {
 		return false
@@ -351,7 +355,7 @@ func antigravityCreditsHasActiveBypassableCooldown(ctx context.Context, auth *Au
 		if auth.LastError == nil {
 			return true
 		}
-		if isQuotaCooldownResultError(auth.LastError) && isAntigravityCreditsQuota429(auth.LastError, antigravityCreditsRetryHintFromError(auth.LastError)) {
+		if isQuotaCooldownResultError(auth.LastError) && isAntigravityOwnCreditsQuota429(auth.LastError, antigravityCreditsRetryHintFromError(auth.LastError)) {
 			return true
 		}
 	}

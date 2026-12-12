@@ -1222,7 +1222,9 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 
 		// Subcase B: Account A returns 402 while Account B is in 429 QUOTA_EXHAUSTED cooldown ->
 		// A is never retried or attempted with credits; Manager enters credits fallback on eligible sibling B.
-		t.Run("402_on_A_with_B_in_429_quota_cooldown_uses_credits_only_on_B", func(t *testing.T) {
+		// homelab: B's quota exhaustion does not admit it to the paid credits lane (upstream
+		// uses credits on B here), so the request ends with A's 402.
+		t.Run("402_on_A_with_B_in_429_quota_cooldown_stops_without_credits", func(t *testing.T) {
 			const model = "claude-sonnet-4-6-402-credits-b"
 			var mu sync.Mutex
 			var calls []string
@@ -1279,14 +1281,14 @@ func TestAntigravityTerminalBillingAndPolicyCodes(t *testing.T) {
 			}
 
 			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			if errExec != nil || string(resp.Payload) != "ok-credits-b" {
-				t.Fatalf("Execute() = (%q, %v), want ok-credits-b via sibling credits fallback", string(resp.Payload), errExec)
+			if len(resp.Payload) != 0 || statusCodeFromError(errExec) != http.StatusPaymentRequired {
+				t.Fatalf("Execute() = (%q, %v), want A's 402 and no credits", string(resp.Payload), errExec)
 			}
 			mu.Lock()
 			gotCalls := append([]string(nil), calls...)
 			mu.Unlock()
-			if len(gotCalls) != 2 || gotCalls[0] != "ag-402-pool-a:credits=false" || gotCalls[1] != "ag-402-pool-b:credits=true" {
-				t.Fatalf("calls = %v, want [ag-402-pool-a:credits=false ag-402-pool-b:credits=true]", gotCalls)
+			if len(gotCalls) != 1 || gotCalls[0] != "ag-402-pool-a:credits=false" {
+				t.Fatalf("calls = %v, want [ag-402-pool-a:credits=false]", gotCalls)
 			}
 		})
 
@@ -1442,7 +1444,8 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 			}
 		})
 
-		t.Run("429_QUOTA_EXHAUSTED_3600s_refuses_normal_retry_but_still_allows_credits_lane", func(t *testing.T) {
+		// homelab: the paid credits lane stays closed for a quota exhaustion (upstream opens it).
+		t.Run("429_QUOTA_EXHAUSTED_3600s_refuses_normal_retry_and_credits_lane", func(t *testing.T) {
 			const model = "claude-sonnet-4-6-r2-credits-3600"
 			var mu sync.Mutex
 			var calls []string
@@ -1474,15 +1477,15 @@ func TestAntigravityHub2360Round2ManagerFindings(t *testing.T) {
 			if _, errReg := manager.Register(context.Background(), &Auth{ID: "ag-r2-cred-only", Provider: "antigravity", Status: StatusActive}); errReg != nil {
 				t.Fatalf("Register error = %v", errReg)
 			}
-			resp, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
-			if errExec != nil || string(resp.Payload) != "ok-via-credits" {
-				t.Fatalf("Execute() = (%q, %v), want ok-via-credits", string(resp.Payload), errExec)
+			_, errExec := manager.Execute(context.Background(), []string{"antigravity"}, cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{})
+			if errExec == nil || statusCodeFromError(errExec) != http.StatusTooManyRequests {
+				t.Fatalf("Execute() error = %v, want the HTTP 429", errExec)
 			}
 			mu.Lock()
 			gotCalls := append([]string(nil), calls...)
 			mu.Unlock()
-			if len(gotCalls) != 2 || gotCalls[0] != "ag-r2-cred-only:credits=false" || gotCalls[1] != "ag-r2-cred-only:credits=true" {
-				t.Fatalf("calls = %v, want [ag-r2-cred-only:credits=false ag-r2-cred-only:credits=true]", gotCalls)
+			if len(gotCalls) != 1 || gotCalls[0] != "ag-r2-cred-only:credits=false" {
+				t.Fatalf("calls = %v, want [ag-r2-cred-only:credits=false]", gotCalls)
 			}
 		})
 
