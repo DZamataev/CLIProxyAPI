@@ -1388,6 +1388,12 @@ oauth:
       # quota-reserve-interval: "30m"     # optional: longest gap between quota checks of a busy account (default 30m, minimum 15m)
       # quota-reset-feed: ""               # optional: JSON feed of announced quota resets, polled every 15m (e.g.
                                           # "https://resetgemini.com/data/resets.json"); a reset lifts reserve holds at once
+      # replay-guard-window: "0"           # optional: after every account refused an ordinary Antigravity request with 429,
+                                          # the same client key repeating the identical request (same route, model and body)
+                                          # gets a local 429 "antigravity_replay_guard" with Retry-After instead of hitting
+                                          # Google again, for the upstream Retry-After capped at this window (default "0" = off,
+                                          # e.g. "60s"; minimum 10s). Pinned/continuation turns, websocket, count-tokens, Home
+                                          # mode and mixed-provider models are never guarded.
       # (no key) An account answered with 403 VALIDATION_REQUIRED ("Verify your account") is held, all models, with status
       #   "validation_required" (the request fails over to another account). Independent of the quota-* keys, its quota
       #   summary is checked every 30 min (within the 15 min per-account budget); an answer lifts the hold, so verifying the

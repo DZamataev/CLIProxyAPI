@@ -380,6 +380,13 @@ type AntigravityConfig struct {
 	// the next check asks Google afresh. Empty (the default) disables it.
 	QuotaResetFeed string `yaml:"quota-reset-feed,omitempty" json:"quota-reset-feed,omitempty"`
 
+	// ReplayGuardWindow enables the replay guard: after every account of the pool refused an
+	// ordinary Antigravity request with 429, the same client repeating the identical request
+	// gets a local 429 for up to this long (or the upstream Retry-After, whichever is shorter,
+	// never below 10s). Go duration string; "", "0", "off", "false", "none" or "disabled" (the
+	// default) disables it. Invalid values disable it with a warning.
+	ReplayGuardWindow string `yaml:"replay-guard-window,omitempty" json:"replay-guard-window,omitempty"`
+
 	// AccountImportKey enables the page /antigravity/add, where an operator adds an
 	// Antigravity account by its refresh token. The page asks for this key; it is separate
 	// from the management key. A bcrypt hash ("$2a$…", "$2b$…", "$2y$…") or plain text;
@@ -394,6 +401,28 @@ type AntigravityConfig struct {
 	// for Antigravity credentials suspended with 403 TOS_VIOLATION. Defaults to
 	// false to preserve existing self-healing refresh behavior.
 	SkipRefreshOnTOSViolation bool `yaml:"skip-refresh-on-tos-violation,omitempty" json:"skip-refresh-on-tos-violation,omitempty"`
+}
+
+// AntigravityReplayGuardMinWindow is the shortest effective replay-guard window.
+const AntigravityReplayGuardMinWindow = 10 * time.Second
+
+// ReplayGuardWindowDuration resolves replay-guard-window. Like the other fork keys it never
+// fails config load: an invalid value disables the guard and a positive value below the
+// minimum is raised to it; the returned warning describes what was changed.
+func (c AntigravityConfig) ReplayGuardWindowDuration() (time.Duration, string) {
+	raw := strings.TrimSpace(c.ReplayGuardWindow)
+	switch strings.ToLower(raw) {
+	case "", "0", "off", "false", "none", "disabled":
+		return 0, ""
+	}
+	window, errParse := time.ParseDuration(raw)
+	if errParse != nil || window <= 0 {
+		return 0, fmt.Sprintf("replay-guard-window %q is invalid, replay guard disabled", raw)
+	}
+	if window < AntigravityReplayGuardMinWindow {
+		return AntigravityReplayGuardMinWindow, fmt.Sprintf("replay-guard-window %q is below the %s minimum, using %s", raw, AntigravityReplayGuardMinWindow, AntigravityReplayGuardMinWindow)
+	}
+	return window, ""
 }
 
 // AntigravityConnectionPoolConfig controls upstream HTTP/1.1 connection pooling behavior for Antigravity.
