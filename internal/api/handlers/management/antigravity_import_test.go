@@ -523,3 +523,30 @@ func TestAntigravityImportReplaceClearsOldTierAndScope(t *testing.T) {
 		t.Fatalf("current_tier = %v, want free-tier", data["current_tier"])
 	}
 }
+
+// Review T1-R2-4: an add is create-only. A stored credential for the same account that the
+// watcher has not registered yet (bound and subject-named, or a legacy email-named file)
+// answers 409 like a duplicate and is left untouched.
+func TestAntigravityImportAddDoesNotOverwriteUnregisteredFile(t *testing.T) {
+	binding := antigravity.LoginAccountBinding(importTestSubject)
+	for name, meta := range map[string]map[string]any{
+		"antigravity-" + binding + ".json":              {"type": "antigravity", "email": importTestEmail, "refresh_token": "1//stored", antigravity.LoginAccountBindingKey: binding},
+		antigravity.CredentialFileName(importTestEmail): {"type": "antigravity", "email": importTestEmail, "refresh_token": "1//stored", "access_token": "ya29.stored"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := newImportTestEnv(t, importTestKey)
+			path := filepath.Join(env.authDir, name)
+			raw, _ := json.Marshal(meta)
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken})
+			if rec.Code != http.StatusConflict || resp.Status != "exists" {
+				t.Fatalf("status %d %+v, want 409 exists", rec.Code, resp)
+			}
+			if got := readImportFile(t, path)["refresh_token"]; got != "1//stored" {
+				t.Fatalf("stored file overwritten: refresh_token = %v", got)
+			}
+		})
+	}
+}

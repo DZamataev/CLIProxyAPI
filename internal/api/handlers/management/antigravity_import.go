@@ -438,7 +438,9 @@ func (h *Handler) PostAntigravityImport(c *gin.Context) {
 		record.Metadata["paid_tier"] = ""
 	}
 	record.Metadata["current_tier"] = resp.CurrentTier
-	saveCtx := ctx
+	// An add is create-only: a stored credential the watcher has not registered yet is
+	// found under the save lock and answered like a duplicate instead of overwritten.
+	saveCtx := sdkAuth.WithAntigravityCreateOnly(ctx)
 	if existing != nil {
 		// A replace targets that credential: the save checks that it is bound to this Google
 		// account, or is a legacy unbound file for the same email (which it then binds).
@@ -454,7 +456,13 @@ func (h *Handler) PostAntigravityImport(c *gin.Context) {
 		saveCtx = withTargetedOAuthSave(ctx)
 	}
 
-	if _, errSave := h.saveTokenRecord(saveCtx, record); errSave != nil {
+	if _, errSave := h.saveTokenRecord(saveCtx, record); errors.Is(errSave, sdkAuth.ErrAntigravityLoginExists) {
+		resp.Exists = true
+		resp.Status = "exists"
+		resp.Message = "Этот аккаунт уже есть в пуле. Чтобы заменить его токен, отметьте «Заменить токен»."
+		antigravityImportReply(c, http.StatusConflict, resp)
+		return
+	} else if errSave != nil {
 		log.Errorf("antigravity account import: save %s failed: %v", antigravityImportMaskEmail(email), errSave)
 		resp.Status = "save_failed"
 		resp.Message = "Не удалось сохранить аккаунт. Подробности — в журнале cpapi."

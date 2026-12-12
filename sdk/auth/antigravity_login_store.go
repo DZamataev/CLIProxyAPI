@@ -24,6 +24,22 @@ var (
 	errAntigravityLoginRecovery = ErrAntigravityLoginRecovery
 )
 
+// ErrAntigravityLoginExists reports that a create-only save (WithAntigravityCreateOnly)
+// found a stored credential for the same account or slot (fork: the account-import page).
+var ErrAntigravityLoginExists = errors.New("antigravity: a stored credential for this account already exists")
+
+type antigravityCreateOnlyKey struct{}
+
+// WithAntigravityCreateOnly marks a managed login save as create-only: any stored
+// credential it would adopt (same binding, legacy email slot or file name) fails it with
+// ErrAntigravityLoginExists, checked under the save lock (fork).
+func WithAntigravityCreateOnly(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, antigravityCreateOnlyKey{}, true)
+}
+
 type antigravityManagedSaveKey struct{}
 type antigravityLegacyProofKey struct{}
 type antigravityExpectedSnapshotKey struct{}
@@ -206,6 +222,9 @@ func prepareAntigravityLoginSaveWithConfig(ctx context.Context, store coreauth.S
 		sameEmail := email != "" && strings.EqualFold(email, antigravity.NormalizeCredentialEmail(metadataStringValue(entry.Metadata, "email")))
 		if !sameName && !legacySlot && oldBinding != binding && !(isAntigravity && oldBinding == "" && sameEmail) {
 			continue
+		}
+		if createOnly, _ := ctx.Value(antigravityCreateOnlyKey{}).(bool); createOnly {
+			return ctx, ErrAntigravityLoginExists
 		}
 		if !isAntigravity || previous != nil || !filepath.IsLocal(name) || (oldBinding != "" && oldBinding != binding) {
 			return ctx, errAntigravityLoginRecovery
