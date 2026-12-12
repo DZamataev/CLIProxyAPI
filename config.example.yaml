@@ -1406,8 +1406,9 @@ oauth:
       #   The hold runs 6h and is renewed for another 6h whenever a check is answered with VALIDATION_REQUIRED again.
       #   In Home mode none of this happens locally: results of Home-dispatched requests
       #   only go to the control plane, which decides the account's cooldown and recovery (no local 6h hold, no 30 min check).
-      # account-import-key: ""            # optional: enables the page /antigravity/add to add an account by its refresh token;
-                                          # the page asks for this key (bcrypt hash or plain text; empty = page disabled)
+      # account-import-key: ""           # optional: enables /management/antigravity/add to add an account by refresh token;
+                                         # the page asks for this key (bcrypt hash or plain text; empty = page disabled).
+                                         # Authenticated v8 management config reads can return the configured value.
       # aicode-endpoint-mode: "v1internal" # optional: upstream inference protocol ("v1internal" | "auto" | "v1alpha")
                                          # (default "v1internal"; "auto" also requires an upstream migration or endpoint flag, not just auth/aicode scope)
                                          # ("v1alpha" prefers the v1alpha directory; authentication, permission, location, and quota denials never trigger directory fallback)
