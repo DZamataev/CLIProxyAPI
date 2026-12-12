@@ -387,10 +387,11 @@ type AntigravityConfig struct {
 	// default) disables it. Invalid values disable it with a warning.
 	ReplayGuardWindow string `yaml:"replay-guard-window,omitempty" json:"replay-guard-window,omitempty"`
 
-	// AccountImportKey enables the page /antigravity/add, where an operator adds an
+	// AccountImportKey enables /management/antigravity/add, where an operator adds an
 	// Antigravity account by its refresh token. The page asks for this key; it is separate
 	// from the management key. A bcrypt hash ("$2a$…", "$2b$…", "$2y$…") or plain text;
-	// empty (the default) disables the page. Never served by the management config API.
+	// empty (the default) disables the page. Authenticated v8 management config reads
+	// can return the configured value.
 	AccountImportKey string `yaml:"account-import-key,omitempty" json:"-"`
 	// AICodeEndpointMode selects the upstream Antigravity inference protocol.
 	// Supported values: "" / "v1internal" (default), "auto", "v1alpha".
