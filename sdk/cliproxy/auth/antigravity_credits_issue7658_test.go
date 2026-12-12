@@ -1043,6 +1043,9 @@ func TestAntigravityCreditsExecute_ExplicitRequestStopBeatsContinueRule(t *testi
 
 // homelab: VALIDATION_REQUIRED belongs to one account, so it fails over to the next
 // candidate (upstream stopped the request); the other 403 refusals still stop.
+// homelab: VALIDATION_REQUIRED fails over (every account is tried) and the client gets the
+// challenge only when none is left; the paid credits loop does the same, see
+// TestAntigravityCreditsLoopSkipsValidationRequiredCandidate.
 func TestAntigravityCreditsExecute_BareValidationRequiredStopsWithoutRules(t *testing.T) {
 	const model = "claude-sonnet-4-6"
 

@@ -4,8 +4,13 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 // homelab (D3): the paid credits lane never pays for a quota-exhausted model, also at the
@@ -95,5 +100,92 @@ func TestIsAntigravityQuotaExhausted429PrefersTypedReason(t *testing.T) {
 				t.Fatalf("isAntigravityQuotaExhausted429 = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// homelab (review T1-R1-4): a VALIDATION_REQUIRED inside the paid credits loop holds that
+// account and the loop moves on to the next paid candidate; the validation response reaches
+// the client only when no candidate is left.
+func TestAntigravityCreditsLoopSkipsValidationRequiredCandidate(t *testing.T) {
+	validation := &Error{HTTPStatus: http.StatusForbidden, Message: `{"error":{"code":403,"message":"Verify your account to continue.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`}
+	for _, stream := range []bool{false, true} {
+		mode := "execute"
+		if stream {
+			mode = "stream"
+		}
+		for _, withSibling := range []bool{true, false} {
+			name := mode + "/sibling"
+			if !withSibling {
+				name = mode + "/alone"
+			}
+			t.Run(name, func(t *testing.T) {
+				model := "claude-d3-validation-loop-" + strings.ReplaceAll(name, "/", "-")
+				authAID, authBID := "ag-vl-a-"+model, "ag-vl-b-"+model
+				exec := &issue7658CreditsExecutor{
+					executeFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+						if auth.ID == authAID {
+							return cliproxyexecutor.Response{}, validation
+						}
+						return cliproxyexecutor.Response{Payload: []byte("ok-b")}, nil
+					},
+					streamFn: func(_ context.Context, auth *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+						if auth.ID == authAID {
+							return nil, validation
+						}
+						ch := make(chan cliproxyexecutor.StreamChunk, 1)
+						ch <- cliproxyexecutor.StreamChunk{Payload: []byte("ok-b")}
+						close(ch)
+						return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+					},
+				}
+				manager := NewManager(nil, &FillFirstSelector{}, nil)
+				manager.SetConfig(&internalconfig.Config{QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true}})
+				manager.RegisterExecutor(exec)
+				ids := []string{authAID}
+				if withSibling {
+					ids = append(ids, authBID)
+				}
+				reg := registry.GetGlobalRegistry()
+				var candidates []creditsCandidateEntry
+				for _, id := range ids {
+					reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+					cid := id
+					t.Cleanup(func() { reg.UnregisterClient(cid) })
+					registered, errReg := manager.Register(context.Background(), &Auth{ID: id, Provider: "antigravity", Status: StatusActive})
+					if errReg != nil {
+						t.Fatal(errReg)
+					}
+					candidates = append(candidates, creditsCandidateEntry{auth: registered.Clone(), executor: exec, provider: "antigravity", targetModel: model})
+				}
+
+				var payload []byte
+				var ok bool
+				var errRun error
+				if stream {
+					var res *cliproxyexecutor.StreamResult
+					res, ok, errRun = manager.tryAntigravityCreditsExecuteStreamCandidates(context.Background(), cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{Stream: true}, model, candidates)
+					if res != nil {
+						for chunk := range res.Chunks {
+							payload = append(payload, chunk.Payload...)
+						}
+					}
+				} else {
+					var resp cliproxyexecutor.Response
+					resp, ok, errRun = manager.tryAntigravityCreditsExecuteCandidates(context.Background(), cliproxyexecutor.Request{Model: model}, cliproxyexecutor.Options{}, model, candidates)
+					payload = resp.Payload
+				}
+				if withSibling {
+					if errRun != nil || !ok || string(payload) != "ok-b" {
+						t.Fatalf("result = (%q, %v, %v), want the next paid candidate to serve", payload, ok, errRun)
+					}
+				} else if ok || !isAntigravityValidationRequiredError(errRun) {
+					t.Fatalf("result = (%v, %v), want the validation response when no candidate is left", ok, errRun)
+				}
+				held, _ := manager.GetByID(authAID)
+				if held == nil || held.StatusMessage != antigravityValidationHoldStatus {
+					t.Fatalf("account A StatusMessage = %v, want the validation hold", held)
+				}
+			})
+		}
 	}
 }

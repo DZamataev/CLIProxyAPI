@@ -3187,10 +3187,22 @@ func (m *Manager) handleAntigravityCreditsPrepareError(creditsCtx context.Contex
 	if isRequestScopedStop(action, okAction) {
 		return wrapRequestStopError(errPrepare)
 	}
-	if !okAction && (isRequestInvalidError(errPrepare) || isAntigravityValidationRequiredError(errPrepare)) {
+	// homelab: VALIDATION_REQUIRED is held on this account (MarkResult above); the caller
+	// moves on to the next paid candidate and surfaces it only when none is left.
+	if !okAction && isRequestInvalidError(errPrepare) {
 		return errPrepare
 	}
 	return nil
+}
+
+// antigravityCreditsValidationSkip records a VALIDATION_REQUIRED credits candidate as
+// refused for this request and reports whether err was one (homelab).
+func antigravityCreditsValidationSkip(ctx context.Context, authID string, err error) bool {
+	if !isAntigravityValidationRequiredError(err) {
+		return false
+	}
+	recordRequestRefusedAuth(ctx, authID)
+	return true
 }
 
 func (m *Manager) tryAntigravityCreditsExecute(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, bool, error) {
@@ -3235,6 +3247,7 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 		candidateOpts.OriginalRequest = req.Payload
 	}
 	attempted := make(map[string]struct{})
+	var validationErr error // homelab: last VALIDATION_REQUIRED of a skipped paid candidate
 	for _, c := range candidates {
 		if errCtx := ctx.Err(); errCtx != nil {
 			return cliproxyexecutor.Response{}, false, errCtx
@@ -3270,6 +3283,9 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			}
 			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare); errAbort != nil {
 				return cliproxyexecutor.Response{}, false, errAbort
+			}
+			if antigravityCreditsValidationSkip(ctx, c.auth.ID, errPrepare) {
+				validationErr = errPrepare
 			}
 			continue
 		}
@@ -3371,8 +3387,13 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 				if isRequestScopedStop(action, okAction) {
 					return cliproxyexecutor.Response{}, false, wrapRequestStopError(errExec)
 				}
-				if !okAction && (isRequestInvalidError(errExec) || isAntigravityValidationRequiredError(errExec)) {
+				if !okAction && isRequestInvalidError(errExec) {
 					return cliproxyexecutor.Response{}, false, errExec
+				}
+				// homelab: a validation challenge holds this account; try the next paid candidate.
+				if !okAction && antigravityCreditsValidationSkip(ctx, c.auth.ID, errExec) {
+					validationErr = errExec
+					break
 				}
 				if result.CredentialScope {
 					break
@@ -3385,7 +3406,8 @@ func (m *Manager) tryAntigravityCreditsExecuteCandidates(ctx context.Context, re
 			return resp, true, nil
 		}
 	}
-	return cliproxyexecutor.Response{}, false, nil
+	// homelab: with no paid candidate left, the client gets the validation response.
+	return cliproxyexecutor.Response{}, false, validationErr
 }
 
 func (m *Manager) tryAntigravityCreditsExecuteStream(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, bool, error) {
@@ -3417,6 +3439,7 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 		candidateOpts.OriginalRequest = req.Payload
 	}
 	attempted := make(map[string]struct{})
+	var validationErr error // homelab: last VALIDATION_REQUIRED of a skipped paid candidate
 	for _, c := range candidates {
 		if errCtx := ctx.Err(); errCtx != nil {
 			return nil, false, errCtx
@@ -3453,6 +3476,9 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 			if errAbort := m.handleAntigravityCreditsPrepareError(creditsCtx, c, routeModel, creditsOpts, errPrepare); errAbort != nil {
 				return nil, false, errAbort
 			}
+			if antigravityCreditsValidationSkip(ctx, c.auth.ID, errPrepare) {
+				validationErr = errPrepare
+			}
 			continue
 		}
 		c.auth = preparedAuth
@@ -3480,14 +3506,19 @@ func (m *Manager) tryAntigravityCreditsExecuteStreamCandidates(ctx context.Conte
 			if isRequestScopedStop(action, okAction) {
 				return nil, false, wrapRequestStopError(errStream)
 			}
-			if !okAction && (isRequestInvalidError(errStream) || isAntigravityValidationRequiredError(errStream) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream)) {
+			if !okAction && (isRequestInvalidError(errStream) || cliproxyexecutor.IsUpstreamWebsocketTurnError(errStream)) {
 				return nil, false, errStream
+			}
+			// homelab: a validation challenge holds this account; try the next paid candidate.
+			if !okAction && antigravityCreditsValidationSkip(ctx, c.auth.ID, errStream) {
+				validationErr = errStream
 			}
 			continue
 		}
 		return result, true, nil
 	}
-	return nil, false, nil
+	// homelab: with no paid candidate left, the client gets the validation response.
+	return nil, false, validationErr
 }
 
 func antigravityCreditsKVUnavailableError(cause error) error {
