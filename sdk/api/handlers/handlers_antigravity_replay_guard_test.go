@@ -353,6 +353,8 @@ func TestAntigravityReplayGuard_Bypass(t *testing.T) {
 		{name: "internal source", ctx: ctx, execOptions: modelExecutionOptions{InternalSource: true}},
 		{name: "explicit caller scope", ctx: ctx, execOptions: modelExecutionOptions{CallerScope: "plugin"}},
 		{name: "keepalive", ctx: ctx, payload: keepalive},
+		{name: "native continuation token", ctx: ctx, payload: []byte(`{"request":{"continuationToken":"tok-1"}}`)},
+		{name: "unscrubbable signature", ctx: ctx, payload: []byte(`{"aicode":{"thoughtSignature":"bound-aicode-sig"}}`)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := tc.handler

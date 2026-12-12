@@ -272,6 +272,41 @@ func TestAntigravityReplayEvidence_NotRecorded(t *testing.T) {
 	}
 }
 
+func TestAntigravityReplayEvidence_CredentialBoundRequestNotRecorded(t *testing.T) {
+	// One account: the business 429 reaches the normal final exit, but the request was
+	// bound to that account, not refused by the pool.
+	bound := []byte(`{"contents":[{"role":"model","parts":[{"text":"x","signature":"real-bound-sig"}]}]}`)
+	if !IsAntigravityCredentialBoundRequest("", bound) {
+		t.Fatal("test payload is not credential bound")
+	}
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		opts    cliproxyexecutor.Options
+	}{
+		{name: "native unscrubbable signature", payload: bound},
+		{name: "bound material added by the after-auth interceptor", payload: []byte(`{"q":1}`), opts: cliproxyexecutor.Options{
+			RequestAfterAuthInterceptor: func(context.Context, cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+				return cliproxyexecutor.RequestAfterAuthInterceptResponse{Body: bound}
+			},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model, authA, _ := replayGuardIDs("replay-bound")
+			exec := &replayGuardExecutor{modes: map[string]replayGuardMode{authA: replayBusiness429}}
+			manager := newReplayGuardManager(t, exec, model, authA)
+			ctx, call := WithAntigravityReplayCall(context.Background())
+			_, err := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: tc.payload}, tc.opts)
+			if statusCodeFromError(err) != http.StatusTooManyRequests || exec.Calls() != 1 {
+				t.Fatalf("error = %v, calls = %d; want one business 429", err, exec.Calls())
+			}
+			if call.Evidence() != nil {
+				t.Fatal("a credential-bound request produced replay evidence")
+			}
+		})
+	}
+}
+
 func TestAntigravityReplayEvidence_PurelyLocalCooldown(t *testing.T) {
 	model, authA, authB := replayGuardIDs("replay-local")
 	exec := &replayGuardExecutor{modes: map[string]replayGuardMode{authA: replayBusiness429, authB: replayBusiness429}}

@@ -16,6 +16,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // Antigravity replay guard (fork-only).
@@ -204,6 +205,11 @@ func (m *Manager) settleAntigravityReplayCall(ctx context.Context, candidate ant
 	if len(providers) != 1 || providers[0] != "antigravity" || pinnedAuthIDFromMetadata(opts.Metadata) != "" {
 		return
 	}
+	// Credential-bound material (continuation tokens, unscrubbable signatures, a 401 lock)
+	// commits the request to one account, so the pool never refused it as a whole.
+	if attempts := requestAttemptedAuthsFromContext(ctx); attempts == nil || !attempts.ordinaryFailoverAllowed() {
+		return
+	}
 	if statusCodeFromError(finalErr) != http.StatusTooManyRequests {
 		return
 	}
@@ -224,6 +230,18 @@ func (m *Manager) settleAntigravityReplayCall(ctx context.Context, candidate ant
 	call.mu.Lock()
 	call.evidence = &AntigravityReplayEvidence{retryAfter: candidate.retryAfter}
 	call.mu.Unlock()
+}
+
+// IsAntigravityCredentialBoundRequest reports material the Manager binds to one
+// Antigravity credential (keepalive, continuation tokens, unscrubbable signatures)
+// in any of the given payloads; the replay guard never covers such requests.
+func IsAntigravityCredentialBoundRequest(sourceFormat sdktranslator.Format, payloads ...[]byte) bool {
+	for _, payload := range payloads {
+		if bound, _ := classifyAntigravityRequestMaterialForFormat(sourceFormat, payload); bound {
+			return true
+		}
+	}
+	return false
 }
 
 // AntigravityReplayKey is the field-delimited sha256 identifying a repeat of the

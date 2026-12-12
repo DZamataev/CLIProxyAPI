@@ -634,12 +634,12 @@ func (h *BaseAPIHandler) beginAntigravityReplayGuard(ctx context.Context, operat
 	if _, excluded := opts.Metadata[coreexecutor.ExcludedAuthIDsMetadataKey]; excluded {
 		return nil, nil
 	}
+	if coreauth.IsAntigravityCredentialBoundRequest(opts.SourceFormat, req.Payload, opts.OriginalRequest) {
+		return nil, nil
+	}
 	payload := opts.OriginalRequest
 	if len(payload) == 0 {
 		payload = req.Payload
-	}
-	if coresession.IsAntigravityPromptCacheKeepalivePayload(payload) {
-		return nil, nil
 	}
 	requestPath, _ := opts.Metadata[coreexecutor.RequestPathMetadataKey].(string)
 	key := coreauth.AntigravityReplayKey(callerScope, operation, entryProtocol, requestPath, opts.Alt, requestedModel, opts.SourceFormat.String(), payload)
