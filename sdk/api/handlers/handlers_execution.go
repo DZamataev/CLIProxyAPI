@@ -138,11 +138,18 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		execOptions.homeLocalExecutor = grant
 		return h.executeWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
+	replayGuard, replayHit := h.beginAntigravityReplayGuard(ctx, "execute", entryProtocol, originalRequestedModel, providers, req, opts, execOptions)
+	if replayHit != nil {
+		lifecycle.completeError(ctx, replayHit)
+		return nil, nil, replayHit
+	}
 	ctx = coreauth.WithFreshRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
-	resp, err := h.AuthManager.Execute(ctx, providers, req, opts)
+	executeCtx, replayCall := replayGuard.call(ctx)
+	resp, err := h.AuthManager.Execute(executeCtx, providers, req, opts)
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
+		replayGuard.record(replayCall.Evidence(), errMsg)
 		lifecycle.completeError(ctx, errMsg)
 		return nil, nil, errMsg
 	}

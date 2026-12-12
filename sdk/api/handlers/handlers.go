@@ -28,6 +28,7 @@ import (
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
+	log "github.com/sirupsen/logrus"
 	"golang.org/x/net/context"
 )
 
@@ -581,6 +582,91 @@ type BaseAPIHandler struct {
 	// ModelRouterHost optionally routes matching requests to a plugin executor, the router's own
 	// executor, or a built-in provider before model-to-provider resolution and auth selection.
 	ModelRouterHost PluginModelRouterHost
+
+	// replayGuard holds the Antigravity replay-guard keys; created on first use.
+	replayGuard *coreauth.AntigravityReplayGuard
+}
+
+func (h *BaseAPIHandler) antigravityReplayGuard() *coreauth.AntigravityReplayGuard {
+	h.runtimeMu.Lock()
+	defer h.runtimeMu.Unlock()
+	if h.replayGuard == nil {
+		h.replayGuard = coreauth.NewAntigravityReplayGuard(nil)
+	}
+	return h.replayGuard
+}
+
+// antigravityReplayGuardRequest is one client request covered by the Antigravity replay guard.
+type antigravityReplayGuardRequest struct {
+	guard  *coreauth.AntigravityReplayGuard
+	key    string
+	window time.Duration
+}
+
+// beginAntigravityReplayGuard returns nil for requests the guard does not cover (anything
+// but local, unpinned, single-provider Antigravity inference of an authenticated client
+// over HTTP), and an error message when an identical request was refused recently.
+func (h *BaseAPIHandler) beginAntigravityReplayGuard(ctx context.Context, operation, entryProtocol, requestedModel string, providers []string, req coreexecutor.Request, opts coreexecutor.Options, execOptions modelExecutionOptions) (*antigravityReplayGuardRequest, *interfaces.ErrorMessage) {
+	if h == nil || h.AuthManager == nil || h.AuthManager.HomeEnabled() {
+		return nil, nil
+	}
+	if len(providers) != 1 || !strings.EqualFold(strings.TrimSpace(providers[0]), "antigravity") {
+		return nil, nil
+	}
+	if execOptions.InternalSource || execOptions.CallerScope != "" || coreexecutor.DownstreamWebsocket(ctx) {
+		return nil, nil
+	}
+	window := h.AuthManager.AntigravityReplayGuardWindow()
+	if window <= 0 {
+		return nil, nil
+	}
+	var ginCtx *gin.Context
+	if ctx != nil {
+		ginCtx, _ = ctx.Value("gin").(*gin.Context)
+	}
+	callerScope := requestCallerScope(ginCtx)
+	if callerScope == "" || pinnedAuthIDFromContext(ctx) != "" || len(excludedAuthIDsFromContext(ctx)) > 0 {
+		return nil, nil
+	}
+	if pinned, _ := opts.Metadata[coreexecutor.PinnedAuthMetadataKey].(string); strings.TrimSpace(pinned) != "" {
+		return nil, nil
+	}
+	if _, excluded := opts.Metadata[coreexecutor.ExcludedAuthIDsMetadataKey]; excluded {
+		return nil, nil
+	}
+	payload := opts.OriginalRequest
+	if len(payload) == 0 {
+		payload = req.Payload
+	}
+	if coresession.IsAntigravityPromptCacheKeepalivePayload(payload) {
+		return nil, nil
+	}
+	requestPath, _ := opts.Metadata[coreexecutor.RequestPathMetadataKey].(string)
+	key := coreauth.AntigravityReplayKey(callerScope, operation, entryProtocol, requestPath, opts.Alt, requestedModel, opts.SourceFormat.String(), payload)
+	guard := h.antigravityReplayGuard()
+	if remaining, firstHit, hit := guard.Check(key); hit {
+		if firstHit {
+			log.Infof("antigravity replay guard: identical %s request refused locally for %s (key %s)", operation, remaining.Round(time.Second), key[:12])
+		}
+		return nil, executionErrorMessage(coreauth.NewAntigravityReplayGuardError(remaining))
+	}
+	return &antigravityReplayGuardRequest{guard: guard, key: key, window: window}, nil
+}
+
+// call returns ctx with a fresh evidence collector for one Manager call.
+func (r *antigravityReplayGuardRequest) call(ctx context.Context) (context.Context, *coreauth.AntigravityReplayCall) {
+	if r == nil {
+		return ctx, nil
+	}
+	return coreauth.WithAntigravityReplayCall(ctx)
+}
+
+// record remembers the request when the client gets a 429 the Manager proved to be a pool refusal.
+func (r *antigravityReplayGuardRequest) record(evidence *coreauth.AntigravityReplayEvidence, errMsg *interfaces.ErrorMessage) {
+	if r == nil || evidence == nil || errMsg == nil || errMsg.StatusCode != http.StatusTooManyRequests {
+		return
+	}
+	r.guard.Record(r.key, r.window, evidence)
 }
 
 // NewBaseAPIHandlers creates a new API handlers instance.
