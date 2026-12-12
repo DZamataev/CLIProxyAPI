@@ -64,7 +64,7 @@ func isAntigravityStrikeResult(auth *Auth, result Result, disableCooling bool) b
 		isTransientRateLimitResultError(err) || strings.HasPrefix(err.Message, "quota reserve:") {
 		return false
 	}
-	// Structured signal only: a typed quota reason (and no capacity reason), or, without any
+	// Structured signal only: a typed quota reason (and no capacity or rate-limit reason), or, without any
 	// typed reason, the "Individual quota reached" body. The generic "Resource has been
 	// exhausted (e.g. check quota)" 429 depends on the request and never counts.
 	body := antigravityGoogleRPCErrorBodyFromError(err)
@@ -72,7 +72,8 @@ func isAntigravityStrikeResult(auth *Auth, result Result, disableCooling bool) b
 		quota := false
 		for _, reason := range rpcErr.ErrorInfoReasons {
 			switch reason {
-			case "MODEL_CAPACITY_EXHAUSTED":
+			case "MODEL_CAPACITY_EXHAUSTED", "RATE_LIMIT_EXCEEDED":
+				// Either reason vetoes, whatever else the envelope carries.
 				return false
 			case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
 				quota = true
