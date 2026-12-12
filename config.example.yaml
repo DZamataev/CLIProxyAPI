@@ -1395,6 +1395,10 @@ oauth:
                                           # e.g. "60s"; minimum 10s). Pinned/continuation turns, websocket, count-tokens, Home
                                           # mode, mixed-provider models and requests passing a request-interceptor plugin are
                                           # never guarded.
+      # (no key) With quota-revalidate-interval or quota-reserve enabled: three quota 429s in a row ("Individual quota
+      #   reached" / QUOTA_EXHAUSTED) for the same account and model while its quota summary still shows quota left hold
+      #   that pair for at least 15 min (a longer cooldown is kept) and stop quota-revalidate from releasing it early for 2h;
+      #   a successful request, a new credential, an announced reset or 6h without a new 429 clears the count.
       # (no key) An account answered with 403 VALIDATION_REQUIRED ("Verify your account") is held, all models, with status
       #   "validation_required" (the request fails over to another account). Independent of the quota-* keys, its quota
       #   summary is checked every 30 min (within the 15 min per-account budget); an answer lifts the hold, so verifying the
