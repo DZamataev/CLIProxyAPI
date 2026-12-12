@@ -2357,6 +2357,10 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				state := ensureModelState(auth, modelKey)
 				modelState = state
 				resetModelState(state, now)
+				if !isCountTokensResult(result) {
+					// homelab: an accepted inference success ends a strike series.
+					m.clearAntigravityStrikesLocked(auth.ID, modelKey)
+				}
 				auth.credentialRetryAfter = time.Time{}
 				auth.authCredentialRebindUntil = time.Time{}
 				auth.nonAuthCredentialRetryAfter = time.Time{}
@@ -2806,6 +2810,8 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 					if !state.NextRetryAfter.IsZero() && prevModelRetryAfter.After(state.NextRetryAfter) && prevModelRetryAfter.After(now) {
 						state.NextRetryAfter = prevModelRetryAfter
 					}
+					// homelab: count a quota 429 strike; the third holds the pair (antigravity_strike_breaker.go).
+					m.applyAntigravityStrikeLocked(auth, modelKey, state, result, disableCooling, now)
 					// Capture the dispatch watermark before composing layers so the
 					// independent shadow carries this failure's stale-success
 					// protection (issue #6690).

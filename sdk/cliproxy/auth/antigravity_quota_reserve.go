@@ -152,6 +152,8 @@ type antigravityQuotaRecord struct {
 	// validationCheckedAt: when the validation hold last tried a check of its own.
 	validationHeld      bool
 	validationCheckedAt time.Time
+	// strikes: strike-breaker state per ModelStates key (antigravity_strike_breaker.go).
+	strikes map[string]*antigravityStrikeState
 }
 
 func authServedCount(auth *Auth) int64 { return auth.Success + auth.Failed }
@@ -176,6 +178,7 @@ func (m *Manager) antigravityQuotaRecordLocked(auth *Auth) *antigravityQuotaReco
 			record.missingProjectWarned = false
 		}
 		record.identity = identity
+		record.strikes = nil
 		record.summary = nil
 		record.rates = nil
 		record.served = false

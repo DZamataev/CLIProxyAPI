@@ -1,0 +1,191 @@
+package auth
+
+import (
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	log "github.com/sirupsen/logrus"
+)
+
+// Antigravity strike-breaker (fork-only).
+//
+// Google sometimes answers one model of an account with a quota 429 ("Individual quota
+// reached", QUOTA_EXHAUSTED) while the account's quota summary still shows plenty left. The
+// quota revalidator then trusts the summary and releases the cooldown, the next request
+// gets the same 429, and the pair flaps. The breaker counts such strikes per (auth,
+// ModelStates key): a strike is a quota 429 the ordinary cooldown writer accepted while the
+// summary was "optimistic" (present, not stale, the model's family above
+// max(quota-revalidate-min-left, quota-reserve)). Strikes are consecutive: an accepted
+// inference success of the pair clears them; a revalidate release does not (that is the
+// flap being counted). Each dispatch counts once (a dispatch made before the previous
+// strike was counted does not count again). The counter forgets after
+// antigravityStrikeExpiry without a strike.
+//
+// At the antigravityStrikeLimit-th strike the cooldown becomes at least
+// antigravityStrikeHold (a longer one is kept) and for antigravityStrikeWindow the
+// revalidator may not release the pair early; the counter restarts. Everything else
+// (reserve holds, validation holds, upstream backoff of other 429s, session affinity) is
+// untouched. A new account identity, a global quota reset from the feed, or the expiry
+// clears the state. Without quota-revalidate and quota-reserve there is no summary and the
+// breaker never counts. State lives in the quota record under antigravityQuotaMu, outside
+// ModelState, so resetModelState does not erase it.
+
+const (
+	antigravityStrikeLimit  = 3
+	antigravityStrikeHold   = 15 * time.Minute
+	antigravityStrikeWindow = 2 * time.Hour
+	antigravityStrikeExpiry = 6 * time.Hour
+)
+
+type antigravityStrikeState struct {
+	credentialVersion uint64
+	count             int
+	lastStrikeAt      time.Time
+	// countedSeq is the execution sequence issued when the last strike was counted: a
+	// result of a dispatch up to it predates that strike and does not count again.
+	countedSeq   uint64
+	breakerUntil time.Time
+}
+
+// isAntigravityStrikeResult reports whether a result the cooldown writer is applying is a
+// candidate strike: an Antigravity inference quota exhaustion on one model by structured
+// signal. Capacity, rate limits, generic request-dependent 429s, credential-scoped,
+// transient, forced, count-tokens and the reserve's synthetic 429 never are.
+func isAntigravityStrikeResult(auth *Auth, result Result, disableCooling bool) bool {
+	if auth == nil || !isAntigravityProvider(auth.Provider) || disableCooling || result.CredentialScope ||
+		result.Error == nil || result.ExecutionSeq == 0 || isCountTokensResult(result) {
+		return false
+	}
+	err := result.Error
+	if err.HTTPStatus != http.StatusTooManyRequests || err.Code == ErrorCodeForceCooldown ||
+		isTransientRateLimitResultError(err) || strings.HasPrefix(err.Message, "quota reserve:") {
+		return false
+	}
+	// Structured signal only: a typed quota reason (and no capacity reason), or, without any
+	// typed reason, the "Individual quota reached" body. The generic "Resource has been
+	// exhausted (e.g. check quota)" 429 depends on the request and never counts.
+	body := antigravityGoogleRPCErrorBodyFromError(err)
+	if rpcErr, ok := antigravity.ParseGoogleInBandRPCError([]byte(body)); ok && len(rpcErr.ErrorInfoReasons) > 0 {
+		quota := false
+		for _, reason := range rpcErr.ErrorInfoReasons {
+			switch reason {
+			case "MODEL_CAPACITY_EXHAUSTED":
+				return false
+			case "QUOTA_EXHAUSTED", "QUOTA_ENDPOINT_EXHAUSTED", "QUOTA_PRODUCT_EXHAUSTED", "QUOTA_RECIPE_EXHAUSTED":
+				quota = true
+			}
+		}
+		return quota
+	}
+	if body == "" {
+		body = err.Message
+	}
+	return strings.Contains(strings.ToLower(body), "individual quota reached")
+}
+
+// antigravityStrikeThreshold returns the family fraction above which a summary is
+// optimistic, and false when neither quota-revalidate nor quota-reserve is on.
+func (m *Manager) antigravityStrikeThreshold() (float64, bool) {
+	if m == nil || m.HomeEnabled() {
+		return 0, false
+	}
+	cfg := m.runtimeConfigSnapshot()
+	settings, _ := antigravityQuotaRevalidateSettingsFromConfig(cfg)
+	reserve, _ := antigravityQuotaReserveSettingsFromConfig(cfg)
+	if settings.interval <= 0 && reserve.reserve <= 0 {
+		return 0, false
+	}
+	return math.Max(settings.minLeft, reserve.reserve), true
+}
+
+// recordAntigravityStrikeLocked counts a strike result for (auth, key) and reports whether
+// it tripped the breaker. Caller holds the auth mutation lock and m.mu (the cooldown
+// writer), never antigravityQuotaMu.
+func (m *Manager) recordAntigravityStrikeLocked(auth *Auth, key string, seq uint64, now time.Time) bool {
+	threshold, active := m.antigravityStrikeThreshold()
+	if !active || strings.TrimSpace(key) == "" {
+		return false
+	}
+	m.antigravityQuotaMu.Lock()
+	defer m.antigravityQuotaMu.Unlock()
+	record := m.antigravityQuotaRecordLocked(auth)
+	summary := record.summary
+	if summary == nil || record.summaryStale || summary.identity != record.identity {
+		return false
+	}
+	left, present := antigravityQuotaFamilyMinimums(summary.buckets)[antigravityQuotaModelFamily(key)]
+	if !present || left <= threshold {
+		return false
+	}
+	if record.strikes == nil {
+		record.strikes = make(map[string]*antigravityStrikeState)
+	}
+	state := record.strikes[key]
+	if state == nil || state.credentialVersion != auth.CredentialVersion || now.Sub(state.lastStrikeAt) >= antigravityStrikeExpiry {
+		state = &antigravityStrikeState{credentialVersion: auth.CredentialVersion}
+		record.strikes[key] = state
+	}
+	if seq <= state.countedSeq {
+		return false
+	}
+	state.count++
+	state.lastStrikeAt = now
+	state.countedSeq = m.currentExecutionSeq()
+	if state.count < antigravityStrikeLimit {
+		return false
+	}
+	state.count = 0
+	state.breakerUntil = now.Add(antigravityStrikeWindow)
+	log.Infof("antigravity strike breaker: %s model=%s held at least %s after %d quota 429s in a row with quota left in the summary; no early release until %s",
+		formatAuthIdentity(auth, "antigravity"), key, antigravityStrikeHold, antigravityStrikeLimit, state.breakerUntil.UTC().Format(time.RFC3339))
+	return true
+}
+
+// applyAntigravityStrikeLocked is the cooldown writer's hook for a model-scoped failure
+// already written to state: a tripping strike raises the deadline to at least
+// antigravityStrikeHold from now. Caller holds the auth mutation lock and m.mu.
+func (m *Manager) applyAntigravityStrikeLocked(auth *Auth, key string, state *ModelState, result Result, disableCooling bool, now time.Time) {
+	if state == nil || !isAntigravityStrikeResult(auth, result, disableCooling) {
+		return
+	}
+	if !m.recordAntigravityStrikeLocked(auth, key, result.ExecutionSeq, now) {
+		return
+	}
+	hold := now.Add(antigravityStrikeHold)
+	if hold.After(state.NextRetryAfter) {
+		state.NextRetryAfter = hold
+	}
+	if state.Quota.Exceeded && hold.After(state.Quota.NextRecoverAt) {
+		state.Quota.NextRecoverAt = hold
+	}
+	state.Unavailable = true
+}
+
+// clearAntigravityStrikesLocked forgets the strikes of (authID, key) after an accepted
+// inference success of that pair. Caller holds m.mu.
+func (m *Manager) clearAntigravityStrikesLocked(authID, key string) {
+	m.antigravityQuotaMu.Lock()
+	defer m.antigravityQuotaMu.Unlock()
+	if record := m.antigravityQuotaRecords[authID]; record != nil {
+		delete(record.strikes, key)
+	}
+}
+
+// antigravityStrikeBreakerActiveLocked reports whether the breaker of (auth, key) forbids
+// an early release now. Caller holds m.mu (read or write), never antigravityQuotaMu.
+func (m *Manager) antigravityStrikeBreakerActiveLocked(auth *Auth, key string, now time.Time) bool {
+	if auth == nil {
+		return false
+	}
+	m.antigravityQuotaMu.Lock()
+	defer m.antigravityQuotaMu.Unlock()
+	record := m.antigravityQuotaRecords[auth.ID]
+	if record == nil || record.identity != antigravityQuotaIdentityOf(auth) {
+		return false
+	}
+	state := record.strikes[key]
+	return state != nil && state.credentialVersion == auth.CredentialVersion && state.breakerUntil.After(now)
+}

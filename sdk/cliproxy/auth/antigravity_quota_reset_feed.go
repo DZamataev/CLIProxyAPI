@@ -209,6 +209,8 @@ func (m *Manager) applyAntigravityQuotaReset(resetAt, now time.Time) int {
 	defer m.antigravityQuotaMu.Unlock()
 	affected := 0
 	for _, record := range m.antigravityQuotaRecords {
+		// A global reset makes earlier strikes meaningless (antigravity_strike_breaker.go).
+		record.strikes = nil
 		staleSummary := record.summary != nil && record.summary.fetchedAt.Before(resetAt)
 		holds := len(record.holds) > 0 && (record.summary == nil || staleSummary)
 		if !staleSummary && !holds {

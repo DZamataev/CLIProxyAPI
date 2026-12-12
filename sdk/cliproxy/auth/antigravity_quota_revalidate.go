@@ -327,7 +327,8 @@ func (m *Manager) quotaReleaseFenceFor(authID string, now time.Time, minCooldown
 			continue
 		}
 		deadline, ok := releasableModelQuotaCooldown(auth, state, now)
-		if !ok || deadline.Sub(now) < minCooldown || m.antigravityReserveOwnsLocked(authID, key, state) {
+		if !ok || deadline.Sub(now) < minCooldown || m.antigravityReserveOwnsLocked(authID, key, state) ||
+			m.antigravityStrikeBreakerActiveLocked(auth, key, now) {
 			continue
 		}
 		fence.models[key] = modelQuotaFenceOf(state)
@@ -373,7 +374,10 @@ func (m *Manager) releaseModelQuotaCooldowns(ctx context.Context, authID string,
 		if !okFence || state == nil || !modelQuotaFenceOf(state).equal(want) {
 			continue
 		}
-		if _, ok := releasableModelQuotaCooldown(auth, state, now); !ok || m.antigravityReserveOwnsLocked(authID, key, state) {
+		// The strike-breaker veto is checked here, under the release lock, so a strike
+		// committed after the fence was taken still wins.
+		if _, ok := releasableModelQuotaCooldown(auth, state, now); !ok || m.antigravityReserveOwnsLocked(authID, key, state) ||
+			m.antigravityStrikeBreakerActiveLocked(auth, key, now) {
 			continue
 		}
 		// Safe: the predicate proved every layer besides the plain quota cooldown is inactive.
@@ -555,7 +559,8 @@ func (m *Manager) antigravityQuotaCandidates(now time.Time, minCooldown time.Dur
 			continue
 		}
 		for key, state := range auth.ModelStates {
-			if deadline, ok := releasableModelQuotaCooldown(auth, state, now); ok && deadline.Sub(now) >= minCooldown && !m.antigravityReserveOwnsLocked(id, key, state) {
+			if deadline, ok := releasableModelQuotaCooldown(auth, state, now); ok && deadline.Sub(now) >= minCooldown && !m.antigravityReserveOwnsLocked(id, key, state) &&
+				!m.antigravityStrikeBreakerActiveLocked(auth, key, now) {
 				ids = append(ids, id)
 				break
 			}
