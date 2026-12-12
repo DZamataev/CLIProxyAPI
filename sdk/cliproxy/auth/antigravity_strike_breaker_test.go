@@ -329,21 +329,33 @@ func TestAntigravityStrikeBreakerResetFeedAndExpiryClear(t *testing.T) {
 
 func TestAntigravityStrikeBreakerSurvivesAccessTokenRefresh(t *testing.T) {
 	const id, model = "ag-strike-refresh", "claude-sonnet-4-6"
+	ctx := t.Context()
 	manager := newAGStrikeCreditsManager(t, model, id)
+	original, _ := manager.GetByID(id)
+	original.Metadata["email"] = "first@example.test"
+	original.Metadata["refresh_token"] = "original-grant"
+	if _, errUpdate := manager.Update(ctx, original); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
 	agStrikeSummary(t, manager, id)
 	inFlight := manager.nextExecutionSeq()
 	for range antigravityStrikeLimit {
 		agStrikeResult(manager, id, model, http.StatusTooManyRequests, agStrikeQuota, time.Second, nil)
 	}
-	before, _ := agStrikeState(manager, id, model)
+	before, tripped := agStrikeState(manager, id, model)
+	if !tripped || before.accountIdentity == "" || !before.holdUntil.After(time.Now()) {
+		t.Fatalf("fixture did not trip for an identified account: %+v", before)
+	}
 	base, _ := manager.GetByID(id)
 	updated := base.Clone()
 	updated.Metadata["access_token"] = "new-bearer"
-	refreshed, errRefresh := manager.UpdateRefreshedAuth(context.Background(), base, updated)
-	if errRefresh != nil || refreshed == nil || refreshed.CredentialVersion == base.CredentialVersion {
-		t.Fatalf("fixture: expected credential version to change: %v", errRefresh)
+	updated.Metadata["refresh_token"] = "rotated-grant"
+	refreshed, errRefresh := manager.UpdateRefreshedAuth(ctx, base, updated)
+	if errRefresh != nil || refreshed == nil || refreshed.CredentialVersion == base.CredentialVersion ||
+		authRefreshToken(refreshed) != "rotated-grant" {
+		t.Fatalf("fixture: expected the credential version and grant to change: %v", errRefresh)
 	}
-	manager.revalidateAntigravityAuthQuota(context.Background(), id, agStrikeSettings())
+	manager.revalidateAntigravityAuthQuota(ctx, id, agStrikeSettings())
 	state := agQuotaState(t, manager, id, model)
 	if !state.NextRetryAfter.Equal(before.holdUntil) {
 		t.Errorf("refresh or revalidation changed the trip deadline to %s, want %s", state.NextRetryAfter, before.holdUntil)
@@ -361,14 +373,39 @@ func TestAntigravityStrikeBreakerSurvivesAccessTokenRefresh(t *testing.T) {
 	agStrikeResult(manager, id, model, http.StatusTooManyRequests, agStrikeRateLimit429, time.Minute,
 		func(r *Result) { r.ExecutionSeq = inFlight })
 	auth, _ := manager.GetByID(id)
-	ctx := manager.withAntigravityModelState(context.Background(), auth)
-	if CheckAntigravityDirectCreditsModel(ctx, auth, model, time.Now()) == nil ||
-		CheckAntigravityTargetModel(ctx, auth, model, time.Now(), true) == nil {
+	live := manager.withAntigravityModelState(ctx, auth)
+	if CheckAntigravityDirectCreditsModel(live, auth, model, time.Now()) == nil ||
+		CheckAntigravityTargetModel(live, auth, model, time.Now(), true) == nil {
 		t.Error("refresh reopened paid credits during the hold")
 	}
-	candidates, _ := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), model, cliproxyexecutor.Options{})
+	candidates, _ := manager.findAllAntigravityCreditsCandidateAuths(ctx, model, cliproxyexecutor.Options{})
 	if len(candidates) != 0 {
 		t.Errorf("refresh reopened paid candidate selection: %d candidates", len(candidates))
+	}
+
+	// Switch Google accounts without changing the auth ID, project or registration.
+	replacement := auth.Clone()
+	replacement.Metadata["email"] = "second@example.test"
+	replacement.Metadata["refresh_token"] = "replacement-grant"
+	replacement.Metadata["access_token"] = "replacement-bearer"
+	replaced, errUpdate := manager.Update(ctx, replacement)
+	if errUpdate != nil || replaced == nil {
+		t.Fatalf("replace account: %v", errUpdate)
+	}
+	if antigravityQuotaIdentityOf(replaced) != antigravityQuotaIdentityOf(auth) {
+		t.Fatal("fixture changed the registration or project")
+	}
+	at := time.Now()
+	manager.mu.RLock()
+	vetoed = manager.antigravityStrikeBreakerActiveLocked(replaced, model, at)
+	manager.mu.RUnlock()
+	if vetoed || manager.antigravityStrikeHoldActiveForModel(replaced, model, at) {
+		t.Error("replacement account inherited the old breaker's vetoes")
+	}
+	agStrikeSummary(t, manager, id)
+	agStrikeResult(manager, id, model, http.StatusTooManyRequests, agStrikeQuota, time.Second, nil)
+	if state, _ := agStrikeState(manager, id, model); state.count != 1 || !state.breakerUntil.IsZero() {
+		t.Fatalf("replacement account continued the old strike series: %+v", state)
 	}
 }
 
