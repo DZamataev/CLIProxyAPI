@@ -166,12 +166,16 @@ func (m *Manager) applyAntigravityStrikeLocked(auth *Auth, key string, state *Mo
 }
 
 // clearAntigravityStrikesLocked forgets the strikes of (authID, key) after an accepted
-// inference success of that pair. Caller holds m.mu.
-func (m *Manager) clearAntigravityStrikesLocked(authID, key string) {
+// inference success of that pair from dispatch seq. A success of a dispatch made before the
+// last strike was counted proves nothing (a revalidate release resets the model's own
+// watermark, so the breaker's countedSeq decides). Caller holds m.mu.
+func (m *Manager) clearAntigravityStrikesLocked(authID, key string, seq uint64) {
 	m.antigravityQuotaMu.Lock()
 	defer m.antigravityQuotaMu.Unlock()
 	if record := m.antigravityQuotaRecords[authID]; record != nil {
-		delete(record.strikes, key)
+		if state := record.strikes[key]; state != nil && seq > state.countedSeq {
+			delete(record.strikes, key)
+		}
 	}
 }
 

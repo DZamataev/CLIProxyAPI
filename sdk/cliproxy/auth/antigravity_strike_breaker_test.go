@@ -341,3 +341,26 @@ func TestAntigravityStrikeBreakerIdentityChangeClears(t *testing.T) {
 		t.Fatalf("the replaced credential continued the old series: %+v", state)
 	}
 }
+
+// Review T2-R1-2: a success of a dispatch made before the last counted strike does not
+// clear the series, even after a revalidate release reset the model's own watermark; a
+// success of a newer dispatch does.
+func TestAntigravityStrikeBreakerStaleSuccessKeepsSeries(t *testing.T) {
+	const a = "ag-strike-stale-success"
+	manager := newAGStrikeManager(t, a)
+	agStrikeSummary(t, manager, a)
+	older := manager.nextExecutionSeq()
+	agStrikeResult(manager, a, agStrikeModel, http.StatusTooManyRequests, agStrikeQuota, 30*time.Minute, nil)
+	manager.revalidateAntigravityAuthQuota(context.Background(), a, agStrikeSettings())
+	if !agStrikeAvailable(t, manager, a, time.Now()) {
+		t.Fatal("fixture: the revalidator did not release the cooldown")
+	}
+	agStrikeResult(manager, a, agStrikeModel, 0, "", 0, func(r *Result) { r.ExecutionSeq = older })
+	if state, ok := agStrikeState(manager, a, agStrikeModel); !ok || state.count != 1 {
+		t.Fatalf("a pre-strike success cleared the series: %+v (present %v)", state, ok)
+	}
+	agStrikeResult(manager, a, agStrikeModel, 0, "", 0, nil)
+	if _, ok := agStrikeState(manager, a, agStrikeModel); ok {
+		t.Fatal("a newer dispatch's success did not clear the series")
+	}
+}

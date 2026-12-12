@@ -2359,7 +2359,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				resetModelState(state, now)
 				if !isCountTokensResult(result) {
 					// homelab: an accepted inference success ends a strike series.
-					m.clearAntigravityStrikesLocked(auth.ID, modelKey)
+					m.clearAntigravityStrikesLocked(auth.ID, modelKey, result.ExecutionSeq)
 				}
 				auth.credentialRetryAfter = time.Time{}
 				auth.authCredentialRebindUntil = time.Time{}
