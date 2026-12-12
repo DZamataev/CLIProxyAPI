@@ -375,3 +375,44 @@ func TestAntigravityReplayGuard_Bypass(t *testing.T) {
 		})
 	}
 }
+
+func TestAntigravityReplayGuard_BypassWhenRequestInterceptorsActive(t *testing.T) {
+	f := newReplayGuardFixture(t, &replayGuardAntigravityExecutor{}, replayGuardConfig("60s"), 0)
+	ctx := replayGuardRequestContext("client-1", "/v1/chat/completions")
+	body := []byte(`{"q":1}`)
+	optsFor := func() coreexecutor.Options {
+		return coreexecutor.Options{
+			OriginalRequest: body,
+			SourceFormat:    sdktranslator.FromString("openai"),
+			Metadata:        map[string]any{coreexecutor.RequestPathMetadataKey: "/v1/chat/completions"},
+		}
+	}
+	begin := func(opts coreexecutor.Options) (*antigravityReplayGuardRequest, *interfaces.ErrorMessage) {
+		return f.handler.beginAntigravityReplayGuard(ctx, "execute", "openai", f.model, []string{"antigravity"}, coreexecutor.Request{Model: f.model, Payload: body}, opts, modelExecutionOptions{})
+	}
+	// An ordinary request with the same caller, route, model and body was refused.
+	recorded, _ := begin(optsFor())
+	if recorded == nil {
+		t.Fatal("the ordinary request is not covered by the guard")
+	}
+	recorded.record(&coreauth.AntigravityReplayEvidence{}, &interfaces.ErrorMessage{StatusCode: http.StatusTooManyRequests})
+
+	// The repeat would be bound to one credential by its interceptor (say, from a header
+	// the key omits); a lookup before the interceptor runs must not refuse it.
+	bind := func(context.Context, coreexecutor.RequestAfterAuthInterceptRequest) coreexecutor.RequestAfterAuthInterceptResponse {
+		return coreexecutor.RequestAfterAuthInterceptResponse{Body: []byte(`{"request":{"continuationToken":"tok-1"}}`)}
+	}
+	afterAuth := optsFor()
+	afterAuth.RequestAfterAuthInterceptor = bind
+	if r, msg := begin(afterAuth); r != nil || msg != nil {
+		t.Fatalf("after-auth interceptor: begin = (%v, %+v), want the guard bypassed", r, msg)
+	}
+	beforeAuth := optsFor()
+	beforeAuth.RequestBeforeAuthInterceptor = bind
+	if r, msg := begin(beforeAuth); r != nil || msg != nil {
+		t.Fatalf("before-auth interceptor: begin = (%v, %+v), want the guard bypassed", r, msg)
+	}
+	if _, msg := begin(optsFor()); msg == nil {
+		t.Fatal("the control repeat without interceptors was not guarded")
+	}
+}

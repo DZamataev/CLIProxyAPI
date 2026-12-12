@@ -637,6 +637,11 @@ func (h *BaseAPIHandler) beginAntigravityReplayGuard(ctx context.Context, operat
 	if coreauth.IsAntigravityCredentialBoundRequest(opts.SourceFormat, req.Payload, opts.OriginalRequest) {
 		return nil, nil
 	}
+	// A request interceptor may rewrite the request (e.g. bind it to a credential from a
+	// header the key omits) after the lookup, so the key would not describe what is sent.
+	if opts.RequestBeforeAuthInterceptor != nil || opts.RequestAfterAuthInterceptor != nil {
+		return nil, nil
+	}
 	payload := opts.OriginalRequest
 	if len(payload) == 0 {
 		payload = req.Payload
