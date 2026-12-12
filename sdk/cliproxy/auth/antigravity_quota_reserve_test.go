@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -265,113 +265,90 @@ func TestAntigravityReserveFamilies(t *testing.T) {
 	})
 }
 
-func TestAntigravityQuotaBudget_ConcurrentReserveAndRevalidatorShareOneCall(t *testing.T) {
-	release := make(chan struct{})
-	server := &agReserveServer{}
-	server.body.Store(agSummary(agBucket("gemini-5h", 0.5, time.Now().Add(time.Hour))))
-	manager, _ := newAGQuotaTestManager(t, func(w http.ResponseWriter, r *http.Request) {
-		<-release
-		server.handler(w, r)
-	})
-	const id = "ag-reserve-budget"
-	registerAGReserveAuth(t, manager, id, []string{"gemini-4-neon-xhigh"}, nil)
-
-	results := make(chan *antigravityQuotaSnapshot, 2)
-	var wg sync.WaitGroup
-	for _, call := range []struct {
-		maxAge time.Duration
-		caller string
-	}{{0, "reserve"}, {antigravityQuotaFetchBudget, "revalidate"}} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results <- manager.antigravityQuotaSnapshotFor(context.Background(), id, call.maxAge, agReserveSettings, call.caller)
-		}()
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for agReserveRecord(manager, id).inFlight == nil {
-		if time.Now().After(deadline) {
-			t.Fatalf("no fetch started")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(20 * time.Millisecond) // let the second caller find the flight
+// agQuotaConcurrentSnapshots starts a reserve fetch and waits for the revalidator
+// to block on that flight before letting the response finish.
+func agQuotaConcurrentSnapshots(t *testing.T, manager *Manager, id string, entered <-chan struct{}, release chan<- struct{}) (*antigravityQuotaSnapshot, *antigravityQuotaSnapshot) {
+	t.Helper()
+	reserve := make(chan *antigravityQuotaSnapshot, 1)
+	revalidate := make(chan *antigravityQuotaSnapshot, 1)
+	go func() {
+		reserve <- manager.antigravityQuotaSnapshotFor(t.Context(), id, 0, agReserveSettings, "reserve")
+	}()
+	<-entered
+	go func() {
+		revalidate <- manager.antigravityQuotaSnapshotFor(t.Context(), id, antigravityQuotaFetchBudget, agReserveSettings, "revalidate")
+	}()
+	synctest.Wait()
+	premature := len(reserve) != 0 || len(revalidate) != 0
 	close(release)
-	wg.Wait()
-	close(results)
-	var got []*antigravityQuotaSnapshot
-	for snapshot := range results {
-		got = append(got, snapshot)
+	first, second := <-reserve, <-revalidate
+	if premature {
+		t.Fatal("a caller returned before the shared fetch finished")
 	}
-	if server.calls.Load() != 1 {
-		t.Fatalf("summary calls = %d, want 1 (single-flight)", server.calls.Load())
-	}
-	if got[0] == nil || got[0] != got[1] {
-		t.Fatalf("callers got %v and %v, want the same snapshot", got[0], got[1])
-	}
-	// Within the budget: the revalidator reuses the cache, the reserve gets nothing, no call.
-	if cached := manager.antigravityQuotaSnapshotFor(context.Background(), id, antigravityQuotaFetchBudget, agReserveSettings, "revalidate"); cached != got[0] {
-		t.Fatalf("revalidator did not reuse the cached summary")
-	}
-	if fresh := manager.antigravityQuotaSnapshotFor(context.Background(), id, 0, agReserveSettings, "reserve"); fresh != nil {
-		t.Fatalf("reserve got a summary inside the budget")
-	}
-	if server.calls.Load() != 1 {
-		t.Fatalf("summary calls = %d, want still 1 inside the budget", server.calls.Load())
-	}
+	return first, second
 }
 
-// A caller that waited for a flight which then failed must not get the previous summary
-// when it is older than that caller's maxAge (clean read R1-1).
-func TestAntigravityQuotaBudget_WaiterOfFailedFetchGetsNoStaleSummary(t *testing.T) {
-	release := make(chan struct{})
-	manager, _ := newAGQuotaTestManager(t, func(w http.ResponseWriter, _ *http.Request) {
-		<-release
-		http.Error(w, "nope", http.StatusInternalServerError)
+func TestAntigravityQuotaBudget_ConcurrentReserveAndRevalidatorShareOneCall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		body := agSummary(agBucket("gemini-5h", 0.5, time.Now().Add(time.Hour)))
+		exec := &agQuotaTestExecutor{
+			duringFetch:     func() { close(entered); <-release },
+			responseHandler: agQuotaSummaryHandler(body),
+		}
+		manager, _ := newAGQuotaTestManagerWithExecutor(t, exec)
+		const id = "ag-reserve-budget"
+		registerAGReserveAuth(t, manager, id, []string{"gemini-4-neon-xhigh"}, nil)
+
+		first, second := agQuotaConcurrentSnapshots(t, manager, id, entered, release)
+		if calls := exec.callCount(); calls != 1 {
+			t.Fatalf("summary calls = %d, want 1 (single-flight)", calls)
+		}
+		if first == nil || first != second {
+			t.Fatalf("callers got %v and %v, want the same snapshot", first, second)
+		}
+		if cached := manager.antigravityQuotaSnapshotFor(t.Context(), id, antigravityQuotaFetchBudget, agReserveSettings, "revalidate"); cached != first {
+			t.Fatal("revalidator did not reuse the cached summary")
+		}
+		if fresh := manager.antigravityQuotaSnapshotFor(t.Context(), id, 0, agReserveSettings, "reserve"); fresh != nil {
+			t.Fatal("reserve got a summary inside the budget")
+		}
+		if calls := exec.callCount(); calls != 1 {
+			t.Fatalf("summary calls = %d, want still 1 inside the budget", calls)
+		}
 	})
-	const id = "ag-reserve-stale-waiter"
-	registerAGReserveAuth(t, manager, id, []string{"gemini-4-neon-xhigh"}, nil)
+}
 
-	auth, _ := manager.GetByID(id)
-	manager.mu.RLock()
-	manager.antigravityQuotaMu.Lock()
-	record := manager.antigravityQuotaRecordLocked(manager.auths[id])
-	record.summary = &antigravityQuotaSnapshot{
-		identity:  antigravityQuotaIdentityOf(auth),
-		fetchedAt: time.Now().Add(-time.Hour),
-		buckets:   []antigravityQuotaBucketState{{bucketID: "gemini-5h", family: "gemini", fraction: 0.8}},
-	}
-	manager.antigravityQuotaMu.Unlock()
-	manager.mu.RUnlock()
+// A caller that waited for a failed flight must not get a summary older than its maxAge.
+func TestAntigravityQuotaBudget_WaiterOfFailedFetchGetsNoStaleSummary(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		exec := &agQuotaTestExecutor{
+			duringFetch: func() { close(entered); <-release },
+			responseHandler: func(w http.ResponseWriter, _ *http.Request) {
+				http.Error(w, "nope", http.StatusInternalServerError)
+			},
+		}
+		manager, _ := newAGQuotaTestManagerWithExecutor(t, exec)
+		const id = "ag-reserve-stale-waiter"
+		registerAGReserveAuth(t, manager, id, []string{"gemini-4-neon-xhigh"}, nil)
 
-	results := make(chan *antigravityQuotaSnapshot, 2)
-	var wg sync.WaitGroup
-	for _, call := range []struct {
-		maxAge time.Duration
-		caller string
-	}{{0, "reserve"}, {antigravityQuotaFetchBudget, "revalidate"}} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			results <- manager.antigravityQuotaSnapshotFor(context.Background(), id, call.maxAge, agReserveSettings, call.caller)
-		}()
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for agReserveRecord(manager, id).inFlight == nil {
-		if time.Now().After(deadline) {
-			t.Fatalf("no fetch started")
+		manager.mu.RLock()
+		manager.antigravityQuotaMu.Lock()
+		record := manager.antigravityQuotaRecordLocked(manager.auths[id])
+		record.summary = &antigravityQuotaSnapshot{
+			identity:  record.identity,
+			fetchedAt: time.Now().Add(-time.Hour),
+			buckets:   []antigravityQuotaBucketState{{bucketID: "gemini-5h", family: "gemini", fraction: 0.8}},
 		}
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(20 * time.Millisecond) // let the second caller find the flight
-	close(release)
-	wg.Wait()
-	close(results)
-	for snapshot := range results {
-		if snapshot != nil {
-			t.Fatalf("a caller got the hour-old summary after the fetch failed")
+		manager.antigravityQuotaMu.Unlock()
+		manager.mu.RUnlock()
+
+		first, second := agQuotaConcurrentSnapshots(t, manager, id, entered, release)
+		if first != nil || second != nil {
+			t.Fatalf("callers got %v and %v, want no summary after the fetch failed", first, second)
 		}
-	}
+	})
 }
 
 func TestAntigravityQuotaBudget_FailedFetchSpendsSlot(t *testing.T) {
@@ -1045,30 +1022,29 @@ func TestAntigravityQuotaRevalidate_RespectsReserveHoldsAndThreshold(t *testing.
 }
 
 func TestAntigravityQuotaReserve_HotReloadThroughWorker(t *testing.T) {
-	reset := time.Now().Add(2 * time.Hour)
-	manager, _, _ := newAGReserveManager(t, agSummary(agBucket("gemini-5h", 0.01, reset)))
-	const id, key = "ag-reserve-worker", "gemini-4-neon-xhigh"
-	registerAGReserveAuth(t, manager, id, []string{key}, nil)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go manager.runAntigravityQuotaRevalidateEvery(ctx, 5*time.Millisecond)
-	waitFor := func(what string, cond func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for !cond() {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s", what)
-			}
-			time.Sleep(5 * time.Millisecond)
+	synctest.Test(t, func(t *testing.T) {
+		reset := time.Now().Add(2 * time.Hour)
+		handler := agQuotaSummaryHandler(agSummary(agBucket("gemini-5h", 0.01, reset)))
+		manager, _ := newAGQuotaTestManagerWithExecutor(t, &agQuotaTestExecutor{responseHandler: handler})
+		const id, key = "ag-reserve-worker", "gemini-4-neon-xhigh"
+		registerAGReserveAuth(t, manager, id, []string{key}, nil)
+		tick, stop := startAGQuotaTestWorker(t, manager)
+		defer stop()
+
+		reserve := 0.02
+		manager.SetConfig(&internalconfig.Config{Antigravity: internalconfig.AntigravityConfig{QuotaReserve: &reserve}})
+		tick()
+		manager.MarkResult(t.Context(), Result{AuthID: id, Provider: "antigravity", Model: "served-probe", Success: true})
+		tick()
+		if !agReserveHeld(t, manager, id, key) {
+			t.Fatal("enabled reserve did not hold the model")
 		}
-	}
-	reserve := 0.02
-	manager.SetConfig(&internalconfig.Config{Antigravity: internalconfig.AntigravityConfig{QuotaReserve: &reserve}})
-	waitFor("record created", func() bool { return agReserveRecord(manager, id).identity.projectID != "" })
-	manager.MarkResult(context.Background(), Result{AuthID: id, Provider: "antigravity", Model: "served-probe", Success: true})
-	waitFor("hold after enabling", func() bool { return agReserveHeld(t, manager, id, key) })
-	manager.SetConfig(&internalconfig.Config{})
-	waitFor("lift after turning off", func() bool { return !agReserveHeld(t, manager, id, key) })
+		manager.SetConfig(&internalconfig.Config{})
+		tick()
+		if agReserveHeld(t, manager, id, key) {
+			t.Fatal("disabling reserve did not lift the hold")
+		}
+	})
 }
 
 func TestAntigravityQuotaReserve_LogsCarryNoUpstreamText(t *testing.T) {

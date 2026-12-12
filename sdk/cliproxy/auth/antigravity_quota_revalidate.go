@@ -602,18 +602,22 @@ func (m *Manager) runAntigravityQuotaRevalidate(ctx context.Context) {
 }
 
 func (m *Manager) runAntigravityQuotaRevalidateEvery(ctx context.Context, tick time.Duration) {
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	m.runAntigravityQuotaRevalidateTicks(ctx, ticker.C)
+}
+
+func (m *Manager) runAntigravityQuotaRevalidateTicks(ctx context.Context, ticks <-chan time.Time) {
 	if m == nil || ctx == nil {
 		return
 	}
-	ticker := time.NewTicker(tick)
-	defer ticker.Stop()
 	var lastRun time.Time
 	lastWarning := ""
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticks:
 		}
 		if m.HomeEnabled() {
 			continue

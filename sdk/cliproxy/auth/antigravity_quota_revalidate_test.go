@@ -11,8 +11,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -25,16 +25,17 @@ import (
 // agQuotaTestExecutor stands in for the Antigravity executor: HttpRequest injects the
 // auth's bearer token and sends the request to the test server.
 type agQuotaTestExecutor struct {
-	mu           sync.Mutex
-	calls        int
-	refreshCalls int
-	authHeaders  []string
-	bodies       []string
-	contentTypes []string
-	userAgents   []string
-	refreshErr   error
-	fetchErr     error
-	duringFetch  func()
+	mu              sync.Mutex
+	calls           int
+	refreshCalls    int
+	authHeaders     []string
+	bodies          []string
+	contentTypes    []string
+	userAgents      []string
+	refreshErr      error
+	fetchErr        error
+	duringFetch     func()
+	responseHandler http.HandlerFunc
 }
 
 func (e *agQuotaTestExecutor) Identifier() string { return "antigravity" }
@@ -76,6 +77,7 @@ func (e *agQuotaTestExecutor) HttpRequest(ctx context.Context, auth *Auth, req *
 	e.contentTypes = append(e.contentTypes, req.Header.Get("Content-Type"))
 	e.userAgents = append(e.userAgents, req.Header.Get("User-Agent"))
 	hook := e.duringFetch
+	responseHandler := e.responseHandler
 	fetchErr := e.fetchErr
 	e.mu.Unlock()
 	if fetchErr != nil {
@@ -83,6 +85,11 @@ func (e *agQuotaTestExecutor) HttpRequest(ctx context.Context, auth *Auth, req *
 	}
 	if hook != nil {
 		hook()
+	}
+	if responseHandler != nil {
+		recorder := httptest.NewRecorder()
+		responseHandler(recorder, req)
+		return recorder.Result(), nil
 	}
 	out, errReq := http.NewRequestWithContext(ctx, req.Method, req.URL.String(), nil)
 	if errReq != nil {
@@ -107,18 +114,20 @@ var agQuotaTestSettings = antigravityQuotaRevalidateSettings{interval: time.Minu
 
 func newAGQuotaTestManager(t *testing.T, handler http.HandlerFunc) (*Manager, *agQuotaTestExecutor) {
 	t.Helper()
-	previous := quotaCooldownDisabled.Load()
-	quotaCooldownDisabled.Store(false)
-	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
-
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	previousURL := antigravityQuotaSummaryURL
 	antigravityQuotaSummaryURL = server.URL + "/v1internal:retrieveUserQuotaSummary"
 	t.Cleanup(func() { antigravityQuotaSummaryURL = previousURL })
+	return newAGQuotaTestManagerWithExecutor(t, &agQuotaTestExecutor{})
+}
 
+func newAGQuotaTestManagerWithExecutor(t *testing.T, exec *agQuotaTestExecutor) (*Manager, *agQuotaTestExecutor) {
+	t.Helper()
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 	manager := NewManager(nil, &FillFirstSelector{}, nil)
-	exec := &agQuotaTestExecutor{}
 	manager.RegisterExecutor(exec)
 	return manager, exec
 }
@@ -803,57 +812,53 @@ func TestParseConfigBytes_AntigravityQuotaRevalidate(t *testing.T) {
 	}
 }
 
-func TestAntigravityQuotaRevalidateLoop_HotReloadAndStop(t *testing.T) {
-	var hits atomic.Int64
-	manager, _ := newAGQuotaTestManager(t, func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		_, _ = io.WriteString(w, `{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0}]}`)
-	})
-	// Quota stays exhausted, so the cooldown is kept and every due pass probes again; the
-	// per-auth call budget is lifted so each pass may call.
-	previousBudget := antigravityQuotaFetchBudget
-	antigravityQuotaFetchBudget = 0
-	t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
-	registerAGQuotaAuth(t, manager, agQuotaAuth("ag-quota-loop", map[string]*ModelState{"gemini-4-neon-xhigh": agQuotaCooldown(time.Hour)}))
-
-	ctx, cancel := context.WithCancel(context.Background())
+// startAGQuotaTestWorker runs the quota worker on explicit ticks inside a synctest bubble.
+func startAGQuotaTestWorker(t *testing.T, manager *Manager) (tick func(), stop func()) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	ticks := make(chan time.Time)
 	stopped := make(chan struct{})
 	go func() {
-		manager.runAntigravityQuotaRevalidateEvery(ctx, 5*time.Millisecond)
-		close(stopped)
+		defer close(stopped)
+		manager.runAntigravityQuotaRevalidateTicks(ctx, ticks)
 	}()
-	waitFor := func(what string, cond func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for !cond() {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s", what)
-			}
-			time.Sleep(5 * time.Millisecond)
+	return func() {
+			ticks <- time.Now()
+			synctest.Wait()
+		}, func() {
+			cancel()
+			<-stopped
 		}
-	}
+}
 
-	time.Sleep(50 * time.Millisecond)
-	if got := hits.Load(); got != 0 {
-		t.Fatalf("disabled by default, but %d summary calls", got)
-	}
-	manager.SetConfig(&internalconfig.Config{Antigravity: internalconfig.AntigravityConfig{QuotaRevalidateInterval: "1ms"}})
-	waitFor("passes after enabling", func() bool { return hits.Load() >= 2 })
+func TestAntigravityQuotaRevalidateLoop_HotReloadAndStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Exhausted quota keeps the cooldown and lets the next enabled pass probe again.
+		handler := agQuotaSummaryHandler(`{"buckets":[{"bucketId":"gemini-weekly","remainingFraction":0}]}`)
+		manager, exec := newAGQuotaTestManagerWithExecutor(t, &agQuotaTestExecutor{responseHandler: handler})
+		previousBudget := antigravityQuotaFetchBudget
+		antigravityQuotaFetchBudget = 0
+		t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
+		registerAGQuotaAuth(t, manager, agQuotaAuth("ag-quota-loop", map[string]*ModelState{"gemini-4-neon-xhigh": agQuotaCooldown(time.Hour)}))
 
-	manager.SetConfig(&internalconfig.Config{Antigravity: internalconfig.AntigravityConfig{QuotaRevalidateInterval: "off"}})
-	time.Sleep(50 * time.Millisecond)
-	settled := hits.Load()
-	time.Sleep(50 * time.Millisecond)
-	if got := hits.Load(); got != settled {
-		t.Fatalf("passes continued after disabling: %d → %d", settled, got)
-	}
-
-	cancel()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatalf("worker did not stop on context cancel")
-	}
+		tick, stop := startAGQuotaTestWorker(t, manager)
+		defer stop()
+		for _, tc := range []struct {
+			interval string
+			calls    int
+		}{
+			{"", 0},
+			{"1ms", 1},
+			{"off", 1},
+			{"1ms", 2},
+		} {
+			manager.SetConfig(&internalconfig.Config{Antigravity: internalconfig.AntigravityConfig{QuotaRevalidateInterval: tc.interval}})
+			tick()
+			if got := exec.callCount(); got != tc.calls {
+				t.Fatalf("interval %q: summary calls = %d, want %d", tc.interval, got, tc.calls)
+			}
+		}
+	})
 }
 
 // agQuotaBodyError mimics the executor's statusErr: Error() returns the upstream body.
