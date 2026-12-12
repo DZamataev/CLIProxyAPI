@@ -3,12 +3,15 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 const (
@@ -412,5 +415,34 @@ func TestAntigravityStrikeBreakerTrippedPairGetsNoCredits(t *testing.T) {
 	ctx := manager.withAntigravityModelState(context.Background(), auth)
 	if CheckAntigravityDirectCreditsModel(ctx, auth, model, time.Now()) == nil || CheckAntigravityTargetModel(ctx, auth, model, time.Now(), true) == nil {
 		t.Fatal("live paid admission accepted the tripped pair")
+	}
+}
+
+// Review T2-R1-4: the trip INFO line names the auth by its opaque auth_index, never by
+// the file name (a legacy name carries the email).
+func TestAntigravityStrikeBreakerTripLogHidesFileName(t *testing.T) {
+	const a = "antigravity-someone_example_test.json"
+	manager := newAGStrikeManager(t, a)
+	agStrikeSummary(t, manager, a)
+	hook := logtest.NewLocal(log.StandardLogger())
+	for i := 0; i < antigravityStrikeLimit; i++ {
+		agStrikeResult(manager, a, agStrikeModel, http.StatusTooManyRequests, agStrikeQuota, time.Second, nil)
+	}
+	auth, _ := manager.GetByID(a)
+	if auth.Index == "" {
+		t.Fatal("fixture: auth has no auth_index")
+	}
+	found := false
+	for _, entry := range hook.AllEntries() {
+		if !strings.HasPrefix(entry.Message, "antigravity strike breaker:") {
+			continue
+		}
+		found = true
+		if strings.Contains(entry.Message, "someone") || !strings.Contains(entry.Message, "auth_index="+auth.Index) {
+			t.Fatalf("trip line = %q, want auth_index=%s and no file name", entry.Message, auth.Index)
+		}
+	}
+	if !found {
+		t.Fatal("no trip line logged")
 	}
 }

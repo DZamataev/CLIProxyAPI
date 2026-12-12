@@ -140,8 +140,13 @@ func (m *Manager) recordAntigravityStrikeLocked(auth *Auth, key string, seq uint
 	}
 	state.count = 0
 	state.breakerUntil = now.Add(antigravityStrikeWindow)
-	log.Infof("antigravity strike breaker: %s model=%s held at least %s after %d quota 429s in a row with quota left in the summary; no early release until %s",
-		formatAuthIdentity(auth, "antigravity"), key, antigravityStrikeHold, antigravityStrikeLimit, state.breakerUntil.UTC().Format(time.RFC3339))
+	// auth_index (an opaque hash, as in the management panel), never the file name or email.
+	authIndex := strings.TrimSpace(auth.Index)
+	if authIndex == "" {
+		authIndex = stableAuthIndex("id:" + auth.ID)
+	}
+	log.Infof("antigravity strike breaker: auth_index=%s model=%s held at least %s after %d quota 429s in a row with quota left in the summary; no early release until %s",
+		authIndex, key, antigravityStrikeHold, antigravityStrikeLimit, state.breakerUntil.UTC().Format(time.RFC3339))
 	return true
 }
 
