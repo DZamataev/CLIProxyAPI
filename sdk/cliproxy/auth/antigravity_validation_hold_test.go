@@ -421,3 +421,52 @@ func TestAntigravityValidationHold_WorkerLiftsWithoutQuotaConfig(t *testing.T) {
 		t.Fatalf("summary calls = %d, want 1", calls)
 	}
 }
+
+// homelab (review T1-R1-7): an account held during project discovery has no project_id,
+// so no quota summary can be asked for it; the worker asks loadCodeAssist instead on the
+// recheck cadence. VALIDATION_REQUIRED renews the hold, an answer lifts it.
+func TestAntigravityValidationHold_NoProjectRecheckedThroughLoadCodeAssist(t *testing.T) {
+	manager, exec, server := newAGVRManager(t)
+	previousURL := antigravityLoadCodeAssistURL
+	antigravityLoadCodeAssistURL = strings.TrimSuffix(antigravityQuotaSummaryURL, ":retrieveUserQuotaSummary") + ":loadCodeAssist"
+	t.Cleanup(func() { antigravityLoadCodeAssistURL = previousURL })
+	const id = "ag-vr-noproject"
+	agVRRegister(t, manager, id)
+	manager.mu.Lock()
+	delete(manager.auths[id].Metadata, "project_id")
+	manager.mu.Unlock()
+	agVRFail(manager, id, agVRModel, agVRBody)
+
+	// Not due yet: nothing is asked.
+	manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
+	if calls := server.calls.Load(); calls != 0 {
+		t.Fatalf("calls before the recheck = %d, want 0", calls)
+	}
+
+	server.set(http.StatusForbidden, agVRBody)
+	agVRAge(t, manager, id, 5*time.Hour)
+	before := agVRDeadline(t, manager, id)
+	manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
+	if calls := server.calls.Load(); calls != 1 {
+		t.Fatalf("loadCodeAssist calls = %d, want 1", calls)
+	}
+	if got := exec.bodies[len(exec.bodies)-1]; !strings.Contains(got, `"ideType":"ANTIGRAVITY"`) {
+		t.Fatalf("probe body = %s, want a loadCodeAssist request", got)
+	}
+	if after := agVRDeadline(t, manager, id); !after.After(before.Add(4 * time.Hour)) {
+		t.Fatalf("deadline %v → %v, want renewed", before, after)
+	}
+
+	server.set(http.StatusOK, `{"currentTier":{"id":"free-tier"},"paidTier":{"id":"g1-pro-tier"}}`)
+	agVRAge(t, manager, id, 31*time.Minute)
+	manager.antigravityQuotaMu.Lock()
+	manager.antigravityQuotaRecords[id].validationCheckedAt = time.Now().Add(-31 * time.Minute)
+	manager.antigravityQuotaMu.Unlock()
+	manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
+	if calls := server.calls.Load(); calls != 2 {
+		t.Fatalf("loadCodeAssist calls = %d, want 2", calls)
+	}
+	if _, held := antigravityValidationHoldOf(agVRAuth(t, manager, id), time.Now()); held {
+		t.Fatal("hold not lifted after loadCodeAssist answered")
+	}
+}

@@ -1391,7 +1391,9 @@ oauth:
       # (no key) An account answered with 403 VALIDATION_REQUIRED ("Verify your account") is held, all models, with status
       #   "validation_required" (the request fails over to another account). Independent of the quota-* keys, its quota
       #   summary is checked every 30 min (within the 15 min per-account budget); an answer lifts the hold, so verifying the
-      #   account in a browser is enough. Without such a check (Home mode) the hold runs out after 6h.
+      #   account in a browser is enough; an account held before it has a project is checked with loadCodeAssist instead.
+      #   The hold lasts at most 6h. In Home mode none of this happens locally: results of Home-dispatched requests
+      #   only go to the control plane, which decides the account's cooldown and recovery (no local 6h hold, no 30 min check).
       # account-import-key: ""            # optional: enables the page /antigravity/add to add an account by its refresh token;
                                           # the page asks for this key (bcrypt hash or plain text; empty = page disabled)
       # aicode-endpoint-mode: "v1internal" # optional: upstream inference protocol ("v1internal" | "auto" | "v1alpha")
