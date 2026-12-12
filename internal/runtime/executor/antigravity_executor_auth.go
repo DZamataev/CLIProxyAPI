@@ -1158,8 +1158,9 @@ func antigravity401RefreshErrorToReturn(err error) (error, bool) {
 // and v1alpha (aicode) paths. It commits any rotated refresh_token before
 // rejecting identical access tokens via constant-time comparison so callers
 // never lose a rotated refresh token and never replay with the rejected bearer.
-func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Context, auth *cliproxyauth.Auth, usingAICode bool, rejectedToken string) (string, *cliproxyauth.Auth, error) {
-	cliproxyauth.LockAntigravityRequestCredential(ctx)
+func (e *AntigravityExecutor) forceRefreshAntigravityTokenOn401(ctx context.Context, auth *cliproxyauth.Auth, usingAICode bool, rejectedToken string) (token string, updatedAuth *cliproxyauth.Auth, errResult error) {
+	finishRenewal := cliproxyauth.BeginAntigravityRequestCredentialRenewal(ctx)
+	defer func() { finishRenewal(!cliproxyauth.IsAntigravityValidationRequiredError(errResult)) }()
 	if auth == nil {
 		return "", nil, statusErr{code: http.StatusUnauthorized, msg: "missing auth", credentialScoped: true}
 	}

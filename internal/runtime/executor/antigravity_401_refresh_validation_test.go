@@ -64,54 +64,88 @@ func TestAntigravity401RefreshValidationRequiredSurfacesChallenge(t *testing.T) 
 	}
 }
 
-// Through the conductor the challenge holds the account. The 401 refresh locked the
-// request to that account (upstream ownership rule), so this request does not move on;
-// later requests go to the healthy account.
 func TestAntigravity401RefreshValidationRequiredHoldsAccount(t *testing.T) {
 	const okJSON = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`
 	const model = "gemini-4-neon-xhigh"
-	var bCalls int
-	rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() == "https://oauth2.googleapis.com/token" {
-			return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": []string{"application/json"}},
-				Body: io.NopCloser(strings.NewReader(antigravityValidationRequiredBody)), Request: req}, nil
-		}
-		if strings.Contains(req.Header.Get("Authorization"), "tok-401v-a") {
-			return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{"Content-Type": []string{"application/json"}},
-				Body: io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"expired","status":"UNAUTHENTICATED"}}`)), Request: req}, nil
-		}
-		if vrIsGenerate(req) {
-			bCalls++
-		}
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
-			Body: io.NopCloser(strings.NewReader(okJSON)), Request: req}, nil
-	})
-	cfg := &config.Config{}
-	mgr := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
-	mgr.SetConfig(cfg)
-	mgr.SetRoundTripperProvider(issue8943RoundTripperProvider{rt: rt})
-	mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
-	authA := qxNewAuth("https://a.invalid", "0-401v-a", "proj-401v-a", "rt-401v-a")
-	authA.Metadata["access_token"] = "tok-401v-a"
-	authB := qxNewAuth("https://b.invalid", "1-401v-b", "proj-401v-b", "rt-401v-b")
-	authB.Metadata["access_token"] = "tok-401v-b"
-	for _, a := range []*cliproxyauth.Auth{authA, authB} {
-		if _, errReg := mgr.Register(t.Context(), a); errReg != nil {
-			t.Fatal(errReg)
-		}
-		qxRegisterModels(t, a.ID, model)
-	}
+	for _, tc := range []struct {
+		name   string
+		bound  bool
+		pinned bool
+		stream bool
+	}{
+		{name: "transferable"},
+		{name: "transferable stream", stream: true},
+		{name: "bound", bound: true},
+		{name: "explicit pin", pinned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bCalls int
+			rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				if req.URL.String() == "https://oauth2.googleapis.com/token" {
+					return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(strings.NewReader(antigravityValidationRequiredBody)), Request: req}, nil
+				}
+				if strings.Contains(req.Header.Get("Authorization"), "tok-401v-a") {
+					return &http.Response{StatusCode: http.StatusUnauthorized, Header: http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(strings.NewReader(`{"error":{"code":401,"message":"expired","status":"UNAUTHENTICATED"}}`)), Request: req}, nil
+				}
+				if vrIsGenerate(req) {
+					bCalls++
+				}
+				body := okJSON
+				if strings.Contains(req.URL.Path, "streamGenerateContent") {
+					body = "data: " + body + "\n\n"
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+			})
+			cfg := &config.Config{}
+			mgr := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+			mgr.SetConfig(cfg)
+			mgr.SetRoundTripperProvider(issue8943RoundTripperProvider{rt: rt})
+			mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
+			authA := qxNewAuth("https://a.invalid", "0-401v-a", "proj-401v-a", "rt-401v-a")
+			authA.Metadata["access_token"] = "tok-401v-a"
+			authB := qxNewAuth("https://b.invalid", "1-401v-b", "proj-401v-b", "rt-401v-b")
+			authB.Metadata["access_token"] = "tok-401v-b"
+			for _, a := range []*cliproxyauth.Auth{authA, authB} {
+				if _, errReg := mgr.Register(t.Context(), a); errReg != nil {
+					t.Fatal(errReg)
+				}
+				qxRegisterModels(t, a.ID, model)
+			}
 
-	errFirst := vrRun(t, mgr, model, "sess-401v-1", false)
-	if !cliproxyauth.IsAntigravityValidationRequiredError(errFirst) || bCalls != 0 {
-		t.Fatalf("first request err=%v B calls=%d; want the challenge and no move to B (401 ownership lock)", errFirst, bCalls)
-	}
-	held, ok := mgr.GetByID(authA.ID)
-	if !ok || held.StatusMessage != "validation_required" {
-		t.Fatalf("auth A StatusMessage = %q, want validation_required", held.StatusMessage)
-	}
-	before := bCalls
-	if errReq := vrRun(t, mgr, model, "sess-401v-2", false); errReq != nil || bCalls != before+1 {
-		t.Fatalf("next request err=%v B calls %d→%d; want it served by B", errReq, before, bCalls)
+			binding := ""
+			if tc.bound {
+				binding = `"encrypted_content":"bound-token",`
+			}
+			payload := []byte(`{"request":{` + binding + `"contents":[{"role":"user","parts":[{"text":"hi"}]}]}}`)
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatAntigravity, ResponseFormat: sdktranslator.FormatAntigravity, OriginalRequest: payload}
+			if tc.pinned {
+				opts.Metadata = map[string]any{cliproxyexecutor.PinnedAuthMetadataKey: authA.ID}
+			}
+			req := cliproxyexecutor.Request{Model: model, Payload: payload}
+			var errFirst error
+			if tc.stream {
+				errFirst = vrRun(t, mgr, model, "sess-401v-1", true)
+			} else {
+				_, errFirst = mgr.Execute(t.Context(), []string{"antigravity"}, req, opts)
+			}
+			if tc.bound || tc.pinned {
+				if !cliproxyauth.IsAntigravityValidationRequiredError(errFirst) || bCalls != 0 {
+					t.Errorf("first request err=%v B calls=%d, want the challenge and zero calls to B", errFirst, bCalls)
+				}
+			} else if errFirst != nil || bCalls != 1 {
+				t.Errorf("first request err=%v B calls=%d, want success on B", errFirst, bCalls)
+			}
+			held, ok := mgr.GetByID(authA.ID)
+			if !ok || held.StatusMessage != "validation_required" {
+				t.Fatalf("auth A StatusMessage = %q, want validation_required", held.StatusMessage)
+			}
+			before := bCalls
+			if errReq := vrRun(t, mgr, model, "sess-401v-2", false); errReq != nil || bCalls != before+1 {
+				t.Fatalf("next request err=%v B calls %d→%d, want it served by B", errReq, before, bCalls)
+			}
+		})
 	}
 }

@@ -1162,6 +1162,7 @@ type requestAuthIDSet struct {
 	boundRequestMaterial   bool
 	signedRequestMaterial  bool
 	allowOrdinaryFailover  bool
+	antigravityRenewals    int
 }
 
 func (s *requestAuthIDSet) add(authID string) {
@@ -1299,7 +1300,7 @@ func signedAntigravityFailoverRestrictedToAntigravity(ctx context.Context) bool 
 	}
 	attempts.mu.Lock()
 	defer attempts.mu.Unlock()
-	return attempts.signedRequestMaterial && attempts.allowOrdinaryFailover &&
+	return attempts.signedRequestMaterial && attempts.ordinaryFailoverAllowedLocked() &&
 		attempts.credential != nil && canonicalSchedulingProvider(attempts.provider) == "antigravity"
 }
 
@@ -1336,7 +1337,11 @@ func (s *requestAuthIDSet) ordinaryFailoverAllowed() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.allowOrdinaryFailover
+	return s.ordinaryFailoverAllowedLocked()
+}
+
+func (s *requestAuthIDSet) ordinaryFailoverAllowedLocked() bool {
+	return s.allowOrdinaryFailover && s.antigravityRenewals == 0
 }
 
 func committedAntigravityCredentialID(ctx context.Context) string {
@@ -1346,7 +1351,7 @@ func committedAntigravityCredentialID(ctx context.Context) string {
 	}
 	attempts.mu.Lock()
 	defer attempts.mu.Unlock()
-	if attempts.allowOrdinaryFailover || attempts.credential == nil || canonicalSchedulingProvider(attempts.provider) != "antigravity" {
+	if attempts.ordinaryFailoverAllowedLocked() || attempts.credential == nil || canonicalSchedulingProvider(attempts.provider) != "antigravity" {
 		return ""
 	}
 	return strings.TrimSpace(attempts.credential.ID)
@@ -1492,7 +1497,7 @@ func verifyAntigravityRequestCredentialInternal(ctx context.Context, provider st
 		}
 	}
 	if hasPriorOther && (provider == "antigravity" || attempts.provider == "antigravity" || priorDispatchedAntigravity) {
-		if !attempts.allowOrdinaryFailover {
+		if !attempts.ordinaryFailoverAllowedLocked() {
 			return antigravityCredentialReplayError()
 		}
 		if attempts.signedRequestMaterial {
@@ -1505,7 +1510,7 @@ func verifyAntigravityRequestCredentialInternal(ctx context.Context, provider st
 		}
 	}
 	if provider == "antigravity" {
-		if previous := attempts.antigravityCredentials[auth.ID]; previous != nil && !sameAntigravityRequestCredential(previous, auth, attempts.allowOrdinaryFailover) {
+		if previous := attempts.antigravityCredentials[auth.ID]; previous != nil && !sameAntigravityRequestCredential(previous, auth, attempts.ordinaryFailoverAllowedLocked()) {
 			return antigravityCredentialReplayError()
 		}
 	}

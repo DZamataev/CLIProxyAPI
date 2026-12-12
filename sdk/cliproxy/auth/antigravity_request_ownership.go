@@ -703,7 +703,7 @@ func lockAntigravityRequestAfterUnauthorizedForAuth(ctx context.Context, provide
 	}
 	if attempts := requestAttemptedAuthsFromContext(ctx); attempts != nil {
 		attempts.mu.Lock()
-		if !attempts.allowOrdinaryFailover && attempts.credential == nil {
+		if !attempts.ordinaryFailoverAllowedLocked() && attempts.credential == nil {
 			attempts.provider = "antigravity"
 			attempts.credential = auth.Clone()
 			if attempts.antigravityCredentials == nil {
@@ -721,6 +721,26 @@ func LockAntigravityRequestCredential(ctx context.Context) {
 		attempts.mu.Lock()
 		attempts.allowOrdinaryFailover = false
 		attempts.mu.Unlock()
+	}
+}
+
+// BeginAntigravityRequestCredentialRenewal locks rotation during a 401 renewal.
+// The caller keeps the 401 lock unless renewal returns a validation challenge.
+func BeginAntigravityRequestCredentialRenewal(ctx context.Context) func(keepLocked bool) {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil {
+		return func(bool) {}
+	}
+	attempts.mu.Lock()
+	attempts.antigravityRenewals++
+	attempts.mu.Unlock()
+	return func(keepLocked bool) {
+		attempts.mu.Lock()
+		defer attempts.mu.Unlock()
+		attempts.antigravityRenewals--
+		if keepLocked {
+			attempts.allowOrdinaryFailover = false
+		}
 	}
 }
 
