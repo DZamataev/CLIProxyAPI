@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -492,7 +493,11 @@ func TestAntigravityCreditsAllowsTargetQuotaGuards(t *testing.T) {
 	future := now.Add(5 * time.Minute)
 	past := now.Add(-5 * time.Minute)
 
-	const quota429Body = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`
+	// homelab: the paid credits lane never opens for a quota exhaustion, so the eligible
+	// baseline is a typed long rate-limit 429 (upstream uses QUOTA_EXHAUSTED here).
+	const quota429Body = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota).","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
+	const exhausted429Body = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`
+	longHint := map[string]string{antigravityCreditsRetryHintKey: strconv.FormatInt(int64(time.Hour), 10)}
 
 	newBaselineAuth := func() *Auth {
 		return &Auth{
@@ -507,13 +512,19 @@ func TestAntigravityCreditsAllowsTargetQuotaGuards(t *testing.T) {
 			Status:         StatusActive,
 			Unavailable:    true,
 			NextRetryAfter: future,
-			LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: quota429Body},
+			LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: quota429Body, Metadata: longHint},
 			Quota: QuotaState{
 				Exceeded:      true,
 				Reason:        "quota",
 				NextRecoverAt: future,
 			},
 		}
+	}
+
+	exhausted := newPureQuota429State()
+	exhausted.LastError = &Error{HTTPStatus: http.StatusTooManyRequests, Message: exhausted429Body, Metadata: longHint}
+	if antigravityCreditsAllowsTargetQuota(newBaselineAuth(), exhausted, now) || antigravityCreditsAllowsModelState(newBaselineAuth(), exhausted, now) {
+		t.Fatal("homelab: a QUOTA_EXHAUSTED model state must not admit the paid credits lane")
 	}
 
 	// Prove the baseline fixture is positively eligible before mutating individual guards.

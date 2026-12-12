@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -80,13 +81,30 @@ func TestAntigravityExecutorDirectModelCreditsAdmission_Issue8182(t *testing.T) 
 			wantStatus: http.StatusTooManyRequests,
 		},
 		{
-			name: "eligible_quota_429_cooldown",
+			// homelab: a quota exhaustion never admits the paid credits lane (upstream: allowed).
+			name: "quota_exhausted_429_cooldown_refused",
 			state: &cliproxyauth.ModelState{
 				Status:         cliproxyauth.StatusError,
 				Unavailable:    true,
 				NextRetryAfter: future,
 				Quota:          cliproxyauth.QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: future},
 				LastError:      &cliproxyauth.Error{HTTPStatus: http.StatusTooManyRequests, Message: quotaError},
+			},
+			wantAllow:  false,
+			wantStatus: http.StatusTooManyRequests,
+		},
+		{
+			name: "eligible_typed_long_rate_limit_429_cooldown",
+			state: &cliproxyauth.ModelState{
+				Status:         cliproxyauth.StatusError,
+				Unavailable:    true,
+				NextRetryAfter: future,
+				Quota:          cliproxyauth.QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: future},
+				LastError: &cliproxyauth.Error{
+					HTTPStatus: http.StatusTooManyRequests,
+					Message:    `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`,
+					Metadata:   map[string]string{"antigravity_credits_retry_hint_ns": strconv.FormatInt(int64(time.Hour), 10)},
+				},
 			},
 			wantAllow: true,
 		},

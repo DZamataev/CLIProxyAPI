@@ -154,7 +154,8 @@ func TestFindAllAntigravityCreditsCandidateAuths_EnforcesModelStateGuards_Issue8
 			want: 0,
 		},
 		{
-			name: "eligible_quota_429_cooldown",
+			// homelab: a quota exhaustion never admits the paid credits lane (upstream: 1).
+			name: "quota_exhausted_429_cooldown_rejected",
 			state: &ModelState{
 				Status:         StatusError,
 				Unavailable:    true,
@@ -165,6 +166,25 @@ func TestFindAllAntigravityCreditsCandidateAuths_EnforcesModelStateGuards_Issue8
 					NextRecoverAt: future,
 				},
 				LastError: &Error{HTTPStatus: http.StatusTooManyRequests, Message: quotaErrMsg},
+			},
+			want: 0,
+		},
+		{
+			name: "eligible_typed_long_rate_limit_429_cooldown",
+			state: &ModelState{
+				Status:         StatusError,
+				Unavailable:    true,
+				NextRetryAfter: future,
+				Quota: QuotaState{
+					Exceeded:      true,
+					Reason:        "quota",
+					NextRecoverAt: future,
+				},
+				LastError: &Error{
+					HTTPStatus: http.StatusTooManyRequests,
+					Message:    `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota).","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`,
+					Metadata:   map[string]string{antigravityCreditsRetryHintKey: strconv.FormatInt(int64(time.Hour), 10)},
+				},
 			},
 			want: 1,
 		},
@@ -329,7 +349,9 @@ func TestFindAllAntigravityCreditsCandidateAuths_Capacity503DoesNotMaskPrior404C
 func TestFindAllAntigravityCreditsCandidateAuths_SwitchedVariantNotRejectedBySourceModelCooldown_Issue8182(t *testing.T) {
 	const group = "claude-issue8182-group"
 	const high, low = group + "-high", group + "-low"
-	const quotaErrMsg = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exhausted","details":[{"reason":"QUOTA_EXHAUSTED"}]}}`
+	// homelab: a quota exhaustion never admits credits, so the switched variant's cooldown
+	// is a typed long rate limit here (upstream: QUOTA_EXHAUSTED).
+	const quotaErrMsg = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
 	future := time.Now().Add(30 * time.Minute)
 
 	cases := []struct {
@@ -412,7 +434,7 @@ func TestFindAllAntigravityCreditsCandidateAuths_SwitchedVariantNotRejectedBySou
 						Unavailable:    true,
 						NextRetryAfter: future,
 						Quota:          QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: future},
-						LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: quotaErrMsg},
+						LastError:      &Error{HTTPStatus: http.StatusTooManyRequests, Message: quotaErrMsg, Metadata: map[string]string{antigravityCreditsRetryHintKey: strconv.FormatInt(int64(time.Hour), 10)}},
 					},
 				},
 			})

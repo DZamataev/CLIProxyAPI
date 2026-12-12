@@ -2430,6 +2430,12 @@ func isAntigravityQuotaExhausted429(provider string, err error) bool {
 				return true
 			}
 		}
+		// A typed reason (RATE_LIMIT_EXCEEDED, MODEL_CAPACITY_EXHAUSTED, …) decides; Google's
+		// generic message ("Resource has been exhausted (e.g. check quota)") counts only
+		// when the error carries none.
+		if len(rpcErr.ErrorInfoReasons) > 0 {
+			return false
+		}
 		body = rpcErr.Message
 	} else if body == "" {
 		body = extractErrorBody(err)
@@ -2439,10 +2445,11 @@ func isAntigravityQuotaExhausted429(provider string, err error) bool {
 		!isTransientRateLimitError(err) && hasExplicitAntigravityQuotaPhrase(lower) && !hasAntigravityRateLimitPhrase(lower)
 }
 
-// isAntigravityOwnCreditsQuota429 reports whether an attempted account's own 429 admits it
-// to the paid credits lane (homelab: never a quota exhaustion). Since v8.1.23 upstream
-// admits credits per account after a multi-account failover, so the request-level gate in
-// shouldAttemptAntigravityCreditsFallbackForProvider alone no longer keeps credits closed.
+// isAntigravityOwnCreditsQuota429 reports whether a credential's own 429 admits it to the
+// paid credits lane (homelab: never a quota exhaustion). It guards every per-credential
+// admission: the eligibility record of an attempted account, candidate selection and the
+// live direct / late-variant model checks at dispatch, so a credential admitted on another
+// cause cannot be paid for on a quota-exhausted model.
 func isAntigravityOwnCreditsQuota429(err error, retryAfter *time.Duration) bool {
 	return isAntigravityCreditsQuota429(err, retryAfter) && !isAntigravityQuotaExhausted429("antigravity", err)
 }
