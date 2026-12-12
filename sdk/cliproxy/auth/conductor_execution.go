@@ -636,7 +636,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			}
 		}
 		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
-		m.settleAntigravityReplayCall(ctx, replayCandidate, lastErr, normalized, retryModel, opts, attemptedAuths, !terminalRoundRejectedByScheduler && !continuitySession.terminated && !pinnedThread)
+		m.settleAntigravityReplayCall(ctx, replayCandidate, lastErr, normalized, retryModel, opts, !terminalRoundRejectedByScheduler && !continuitySession.terminated && !pinnedThread)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}
@@ -1020,7 +1020,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if !m.HomeEnabled() {
 			lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		}
-		m.settleAntigravityReplayCall(ctx, replayCandidate, lastErr, normalized, retryModel, opts, attemptedAuths, !terminalRoundRejectedByScheduler && !continuitySession.terminated && !pinnedThread)
+		m.settleAntigravityReplayCall(ctx, replayCandidate, lastErr, normalized, retryModel, opts, !terminalRoundRejectedByScheduler && !continuitySession.terminated && !pinnedThread)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}

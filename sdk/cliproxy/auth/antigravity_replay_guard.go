@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"sync"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
@@ -197,7 +199,7 @@ func antigravityReplayCandidateOf(ctx context.Context, err error) antigravityRep
 // settleAntigravityReplayCall decides, at the normal end of a local call, whether
 // its final error is replay evidence. normalEnd is false for scheduler-rejected
 // rounds, terminated continuity sessions and pinned threads.
-func (m *Manager) settleAntigravityReplayCall(ctx context.Context, candidate antigravityReplayCandidate, finalErr error, providers []string, model string, opts cliproxyexecutor.Options, attempted map[string]struct{}, normalEnd bool) {
+func (m *Manager) settleAntigravityReplayCall(ctx context.Context, candidate antigravityReplayCandidate, finalErr error, providers []string, model string, opts cliproxyexecutor.Options, normalEnd bool) {
 	call := antigravityReplayCallFromContext(ctx)
 	if call == nil || !normalEnd || m.HomeEnabled() {
 		return
@@ -219,17 +221,67 @@ func (m *Manager) settleAntigravityReplayCall(ctx context.Context, candidate ant
 		call.mu.Unlock()
 		return
 	}
-	if !candidate.business || len(attempted) == 0 {
+	if !candidate.business {
 		return
 	}
-	// A healthy account this request never tried (e.g. a retry cap ended the round)
-	// would likely serve the repeat, so the pool did not refuse it.
-	if m.inspectPoolAvailabilityForModelAt(ctx, providers, model, opts, time.Now(), attempted, false).hasOtherUnblocked {
+	dispatched := requestAttemptedAuthsFromContext(ctx).executedSnapshot()
+	// A healthy account this request never sent upstream (a retry cap ended the round,
+	// or it was only refused locally and has recovered) would likely serve the repeat.
+	if len(dispatched) == 0 || m.antigravityReplayHasUndispatchedHealthyAccount(ctx, model, opts, dispatched) {
 		return
 	}
 	call.mu.Lock()
 	call.evidence = &AntigravityReplayEvidence{retryAfter: candidate.retryAfter}
 	call.mu.Unlock()
+}
+
+func (s *requestAuthIDSet) executedSnapshot() map[string]struct{} {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.executedIDs)
+}
+
+// antigravityReplayHasUndispatchedHealthyAccount reports an Antigravity account outside
+// dispatched that selection would pick now (the filters of inspectPoolAvailabilityForModelAt)
+// and that has an executable model for the route, as dispatch filters it.
+func (m *Manager) antigravityReplayHasUndispatchedHealthyAccount(ctx context.Context, model string, opts cliproxyexecutor.Options, dispatched map[string]struct{}) bool {
+	now := time.Now()
+	excludeZeroWeight := selectorExcludesZeroWeight(m.Selector())
+	registryRef := registry.GetGlobalRegistry()
+	var untried []*Auth
+	m.mu.RLock()
+	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	for _, candidate := range m.auths {
+		if _, done := dispatched[candidate.ID]; done || isAuthDisabled(candidate) || (excludeZeroWeight && authWeight(candidate) <= 0) {
+			continue
+		}
+		rawProvider := executorKeyFromAuth(candidate)
+		if canonicalSchedulingProvider(rawProvider) != "antigravity" {
+			continue
+		}
+		if _, hasExec := m.executorLocked(rawProvider); !hasExec {
+			if _, hasExec = m.executorLocked("antigravity"); !hasExec {
+				continue
+			}
+		}
+		if !eligibility.allows(candidate, model) || !m.authSupportsRouteModel(registryRef, candidate, model) {
+			continue
+		}
+		if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, candidate, m.selectionModelForAuth(candidate, model), now, opts.Headers); blocked {
+			continue
+		}
+		untried = append(untried, candidate.Clone())
+	}
+	m.mu.RUnlock()
+	for _, candidate := range untried {
+		if models, _, _, _ := m.preparedExecutionModelsWithAliasForRequest(ctx, candidate, model, opts.Headers); len(models) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // IsAntigravityCredentialBoundRequest reports material the Manager binds to one

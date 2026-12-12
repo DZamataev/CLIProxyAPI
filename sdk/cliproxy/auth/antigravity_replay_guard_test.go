@@ -52,6 +52,9 @@ type replayGuardExecutor struct {
 	firstChunk        bool
 	calls             int
 	continuationOwner string
+	order             []string
+	// afterBusiness429 runs when an account answers with a business 429.
+	afterBusiness429 func()
 }
 
 func (*replayGuardExecutor) Identifier() string                      { return "antigravity" }
@@ -67,6 +70,7 @@ func (e *replayGuardExecutor) ContinuationAuth(req cliproxyexecutor.Request, _ c
 func (e *replayGuardExecutor) outcome(ctx context.Context, auth *Auth) error {
 	e.mu.Lock()
 	e.calls++
+	e.order = append(e.order, auth.ID)
 	mode := e.modes[auth.ID]
 	e.mu.Unlock()
 	switch mode {
@@ -80,6 +84,9 @@ func (e *replayGuardExecutor) outcome(ctx context.Context, auth *Auth) error {
 	RecordAntigravityBusinessExecutionAttempt(ctx, auth.ID)
 	switch mode {
 	case replayBusiness429:
+		if e.afterBusiness429 != nil {
+			e.afterBusiness429()
+		}
 		return replayGuardStatusErr{retryAfter: 30 * time.Second}
 	case replayBusinessThenToken429:
 		return replayGuardCredentialErr{replayGuardStatusErr{retryAfter: 30 * time.Second}}
@@ -223,6 +230,7 @@ func TestAntigravityReplayEvidence_NotRecorded(t *testing.T) {
 		payload    string
 		pinA       bool
 		count      bool
+		single     bool
 		wantStatus int
 	}{
 		{name: "429 then 200 failover", modeA: replayBusiness429, modeB: replayOK},
@@ -231,14 +239,18 @@ func TestAntigravityReplayEvidence_NotRecorded(t *testing.T) {
 		{name: "local 429 before upstream", modeA: replayLocal429, modeB: replayLocal429, wantStatus: http.StatusTooManyRequests},
 		{name: "token 429 after the business send", modeA: replayBusinessThenToken429, modeB: replayBusinessThenToken429, wantStatus: http.StatusTooManyRequests},
 		{name: "mixed providers", modeA: replayBusiness429, modeB: replayBusiness429, providers: []string{"antigravity", "claude"}, wantStatus: http.StatusTooManyRequests},
-		{name: "pinned auth", modeA: replayBusiness429, modeB: replayBusiness429, pinA: true, wantStatus: http.StatusTooManyRequests},
-		{name: "continuation turn", modeA: replayBusiness429, modeB: replayBusiness429, payload: `{"continuation":"x"}`, wantStatus: http.StatusTooManyRequests},
+		{name: "pinned auth", modeA: replayBusiness429, pinA: true, single: true, wantStatus: http.StatusTooManyRequests},
+		{name: "continuation turn", modeA: replayBusiness429, payload: `{"continuation":"x"}`, single: true, wantStatus: http.StatusTooManyRequests},
 		{name: "count tokens", modeA: replayBusiness429, modeB: replayBusiness429, count: true, wantStatus: http.StatusTooManyRequests},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			model, authA, authB := replayGuardIDs("replay-none")
 			exec := &replayGuardExecutor{modes: map[string]replayGuardMode{authA: tc.modeA, authB: tc.modeB}, continuationOwner: authA}
-			manager := newReplayGuardManager(t, exec, model, authA, authB)
+			ids := []string{authA, authB}
+			if tc.single {
+				ids = ids[:1]
+			}
+			manager := newReplayGuardManager(t, exec, model, ids...)
 			if tc.maxCreds > 0 {
 				manager.SetRetryConfig(0, 0, tc.maxCreds)
 			}
@@ -304,6 +316,66 @@ func TestAntigravityReplayEvidence_CredentialBoundRequestNotRecorded(t *testing.
 				t.Fatal("a credential-bound request produced replay evidence")
 			}
 		})
+	}
+}
+
+func TestAntigravityReplayEvidence_LocallyRefusedAccountThatRecoveredBlocksRecording(t *testing.T) {
+	// B is selected first and refused locally (no business send); A then gets the final
+	// business 429, by which time B has recovered. B never saw the request, so the
+	// pool did not refuse it.
+	model, authA, authB := replayGuardIDs("replay-recovered")
+	exec := &replayGuardExecutor{modes: map[string]replayGuardMode{authA: replayBusiness429, authB: replayLocal429}}
+	manager := newReplayGuardManager(t, exec, model)
+	for id, priority := range map[string]string{authA: "0", authB: "1"} {
+		auth := &Auth{ID: id, Provider: "antigravity", Attributes: map[string]string{"auth_kind": "oauth", "priority": priority}, Metadata: map[string]any{"access_token": "access-" + id}}
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("Register(%s): %v", id, err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	exec.afterBusiness429 = func() {
+		if _, _, err := manager.ResetQuota(context.Background(), authB); err != nil {
+			t.Errorf("ResetQuota(B): %v", err)
+		}
+	}
+	ctx, call := WithAntigravityReplayCall(context.Background())
+	_, err := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: []byte(`{"q":1}`)}, cliproxyexecutor.Options{})
+	if statusCodeFromError(err) != http.StatusTooManyRequests {
+		t.Fatalf("error = %v, want 429", err)
+	}
+	if len(exec.order) != 2 || exec.order[0] != authB || exec.order[1] != authA {
+		t.Fatalf("attempt order = %v, want B (local refusal) then A (business 429)", exec.order)
+	}
+	if call.Evidence() != nil {
+		t.Fatal("replay evidence recorded although B never sent the request and is healthy again")
+	}
+}
+
+func TestAntigravityReplayEvidence_FinalOAuth429AfterBusiness429NotRecorded(t *testing.T) {
+	// A sends the request and gets a business 429; B then fails on its token with 429,
+	// and that OAuth 429 is what the client sees: not a business answer.
+	model, authA, authB := replayGuardIDs("replay-mixed")
+	exec := &replayGuardExecutor{modes: map[string]replayGuardMode{authA: replayBusiness429, authB: replayOAuth429}}
+	manager := newReplayGuardManager(t, exec, model)
+	for id, priority := range map[string]string{authA: "1", authB: "0"} {
+		auth := &Auth{ID: id, Provider: "antigravity", Attributes: map[string]string{"auth_kind": "oauth", "priority": priority}, Metadata: map[string]any{"access_token": "access-" + id}}
+		if _, err := manager.Register(context.Background(), auth); err != nil {
+			t.Fatalf("Register(%s): %v", id, err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+	}
+	ctx, call := WithAntigravityReplayCall(context.Background())
+	_, err := manager.Execute(ctx, []string{"antigravity"}, cliproxyexecutor.Request{Model: model, Payload: []byte(`{"q":1}`)}, cliproxyexecutor.Options{})
+	if statusCodeFromError(err) != http.StatusTooManyRequests {
+		t.Fatalf("error = %v, want 429", err)
+	}
+	if len(exec.order) != 2 || exec.order[0] != authA || exec.order[1] != authB {
+		t.Fatalf("attempt order = %v, want A (business 429) then B (OAuth 429)", exec.order)
+	}
+	if call.Evidence() != nil {
+		t.Fatal("a final OAuth 429 produced replay evidence because another attempt had sent the request")
 	}
 }
 
