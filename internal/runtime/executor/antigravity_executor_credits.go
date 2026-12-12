@@ -1743,9 +1743,10 @@ func (e *AntigravityExecutor) applyAntigravityUpstreamError(
 	if e != nil {
 		cfg = e.cfg
 	}
-	_, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(statusCode, body)
+	policyReason, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(statusCode, body)
 	requestOnlyPolicy := policyReqTerm && !policyCredTerm
-	if !policyReqTerm && !antigravityCoolingDisabled(auth, cfg) &&
+	// homelab: VALIDATION_REQUIRED is not request-terminal here but is no billing refusal either.
+	if !policyReqTerm && policyReason != "VALIDATION_REQUIRED" && !antigravityCoolingDisabled(auth, cfg) &&
 		(statusCode == http.StatusPaymentRequired || (useCredits && antigravityHasExplicitCreditsBalanceExhaustedReason(body))) {
 		markAntigravityCreditsPermanentlyDisabled(auth)
 	}

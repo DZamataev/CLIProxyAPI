@@ -3,6 +3,7 @@ package executor
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -85,6 +86,68 @@ func TestAntigravityValidationRequiredFailsOverToHealthyAccount(t *testing.T) {
 			}
 			if aCalls.Load() != before || bCalls.Load() != beforeB+2 {
 				t.Fatalf("after the hold: A calls %d → %d, B calls %d → %d; want only B", before, aCalls.Load(), beforeB, bCalls.Load())
+			}
+		})
+	}
+}
+
+// homelab: the same challenge during project discovery (an account without project_id,
+// loadCodeAssist answers 403 VALIDATION_REQUIRED) holds the account and fails over too;
+// upstream 64e7647d4 made that path end the request.
+func TestAntigravityValidationRequiredDuringProjectDiscoveryFailsOver(t *testing.T) {
+	const okJSON = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`
+	const model = "gemini-4-neon-xhigh"
+
+	for _, stream := range []bool{true, false} {
+		name := "non_stream"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			var aCalls, bCalls atomic.Int32
+			// Project discovery goes to Google's own endpoint, so route by token, not by host.
+			rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if strings.Contains(r.Header.Get("Authorization"), "tok-vr-discovery-a") {
+					aCalls.Add(1)
+					return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": []string{"application/json"}},
+						Body: io.NopCloser(strings.NewReader(antigravityValidationRequiredBody)), Request: r}, nil
+				}
+				if vrIsGenerate(r) {
+					bCalls.Add(1)
+				}
+				if stream {
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+						Body: io.NopCloser(strings.NewReader("data: " + okJSON + "\n\n")), Request: r}, nil
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+					Body: io.NopCloser(strings.NewReader(okJSON)), Request: r}, nil
+			})
+
+			cfg := &config.Config{}
+			cfg.RequestRetry = 0
+			mgr := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+			mgr.SetConfig(cfg)
+			mgr.SetRoundTripperProvider(issue8943RoundTripperProvider{rt: rt})
+			mgr.RegisterExecutor(NewAntigravityExecutor(cfg))
+			// "0-" sorts first so round-robin starts on account A, which has no project yet.
+			authA := qxNewAuth("https://a.invalid", "0-vr-discovery-a-"+name, "", "rt-vr-discovery-a")
+			delete(authA.Metadata, "project_id")
+			authA.Metadata["access_token"] = "tok-vr-discovery-a"
+			authB := qxNewAuth("https://b.invalid", "1-vr-discovery-b-"+name, "proj-vr-discovery-b", "rt-vr-discovery-b")
+			authB.Metadata["access_token"] = "tok-vr-discovery-b"
+			for _, a := range []*cliproxyauth.Auth{authA, authB} {
+				if _, errReg := mgr.Register(t.Context(), a); errReg != nil {
+					t.Fatalf("register %s: %v", a.ID, errReg)
+				}
+				qxRegisterModels(t, a.ID, model)
+			}
+
+			errReq := vrRun(t, mgr, model, "sess-vr-discovery-"+name, stream)
+			if aCalls.Load() == 0 {
+				t.Fatalf("fixture: account A's project discovery was never tried (B calls=%d, err=%v)", bCalls.Load(), errReq)
+			}
+			if errReq != nil || bCalls.Load() == 0 {
+				t.Fatalf("err=%v A calls=%d B calls=%d; want failover to B and success", errReq, aCalls.Load(), bCalls.Load())
 			}
 		})
 	}

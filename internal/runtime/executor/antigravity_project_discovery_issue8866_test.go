@@ -461,8 +461,9 @@ func TestIssue8866MissingAntigravityProjectIDErrorClassificationParity(t *testin
 		if got.ErrorCode() != "validation_required" {
 			t.Fatalf("ErrorCode() = %q, want %q", got.ErrorCode(), "validation_required")
 		}
-		if !got.IsCredentialScoped() || !got.IsRequestStop() || got.IsTerminalTOSViolation() {
-			t.Fatalf("flags = (cred=%v stop=%v tos=%v), want (true, true, false)", got.IsCredentialScoped(), got.IsRequestStop(), got.IsTerminalTOSViolation())
+		// homelab: the account is held and the request fails over (no request stop).
+		if !got.IsCredentialScoped() || got.IsRequestStop() || got.IsTerminalTOSViolation() {
+			t.Fatalf("flags = (cred=%v stop=%v tos=%v), want (true, false, false)", got.IsCredentialScoped(), got.IsRequestStop(), got.IsTerminalTOSViolation())
 		}
 		resErr := cliproxyauth.ResultErrorFromError(got)
 		if resErr == nil || resErr.Code != "validation_required" {
@@ -615,7 +616,7 @@ func TestIssue8866PrepareRequestAuthPreservesDiscoveryClassifications(t *testing
 			statusCode: http.StatusForbidden,
 			body:       `{"error":{"code":403,"status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"VALIDATION_REQUIRED"}]}}`,
 			wantCode:   "validation_required",
-			wantStop:   true,
+			wantStop:   false, // homelab: the account is held and the request fails over
 		},
 		{
 			name:         "401_BILLING_DISABLED",

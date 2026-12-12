@@ -2021,7 +2021,7 @@ func missingAntigravityProjectIDError(cause error) statusErr {
 			}
 			if credTerm {
 				sErr.credentialScoped = true
-				if reason != "ACCESS_TOKEN_EXPIRED" {
+				if reason != "ACCESS_TOKEN_EXPIRED" && reason != "VALIDATION_REQUIRED" { // homelab: a validation hold fails over
 					sErr.requestStop = true
 				}
 			}

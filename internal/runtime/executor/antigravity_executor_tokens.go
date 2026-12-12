@@ -281,7 +281,7 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 	}
 
 	logAntigravityUpstreamDiagnostics(auth, statusCode, httpResp.Header, bodyBytes)
-	_, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(statusCode, bodyBytes)
+	policyReason, policyCredTerm, policyReqTerm := parseAntigravityPolicyErrorForStatus(statusCode, bodyBytes)
 	requestOnlyPolicy := policyReqTerm && !policyCredTerm
 	switch statusCode {
 	case http.StatusTooManyRequests:
@@ -297,7 +297,8 @@ func (e *AntigravityExecutor) CountTokens(ctx context.Context, auth *cliproxyaut
 			e.applyAntigravityForbiddenState(e.cfg, auth, bodyBytes)
 		}
 	case http.StatusPaymentRequired:
-		if !policyReqTerm && !antigravityCoolingDisabled(auth, e.cfg) {
+		// homelab: VALIDATION_REQUIRED is not request-terminal here but is no billing refusal either.
+		if !policyReqTerm && policyReason != "VALIDATION_REQUIRED" && !antigravityCoolingDisabled(auth, e.cfg) {
 			markAntigravityCreditsPermanentlyDisabled(auth)
 		}
 		if !requestOnlyPolicy {
