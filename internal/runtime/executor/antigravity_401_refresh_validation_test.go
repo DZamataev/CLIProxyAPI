@@ -68,20 +68,35 @@ func TestAntigravity401RefreshValidationRequiredHoldsAccount(t *testing.T) {
 	const okJSON = `{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]},"finishReason":"STOP"}]}}`
 	const model = "gemini-4-neon-xhigh"
 	for _, tc := range []struct {
-		name   string
-		bound  bool
-		pinned bool
-		stream bool
+		name               string
+		renewThenChallenge bool
+		bound              bool
+		pinned             bool
+		stream             bool
 	}{
 		{name: "transferable"},
 		{name: "transferable stream", stream: true},
 		{name: "bound", bound: true},
 		{name: "explicit pin", pinned: true},
+		{name: "retry transferable", renewThenChallenge: true},
+		{name: "retry transferable stream", renewThenChallenge: true, stream: true},
+		{name: "retry bound", renewThenChallenge: true, bound: true},
+		{name: "retry explicit pin", renewThenChallenge: true, pinned: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var bCalls int
+			var aFreshCalls, bCalls int
 			rt := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
-				if req.URL.String() == "https://oauth2.googleapis.com/token" {
+				switch {
+				case req.URL.String() == "https://oauth2.googleapis.com/token":
+					if tc.renewThenChallenge {
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}},
+							Body: io.NopCloser(strings.NewReader(`{"access_token":"fresh-401v-a","expires_in":3600,"token_type":"Bearer"}`)), Request: req}, nil
+					}
+					fallthrough
+				case req.Header.Get("Authorization") == "Bearer fresh-401v-a":
+					if vrIsGenerate(req) {
+						aFreshCalls++
+					}
 					return &http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Content-Type": []string{"application/json"}},
 						Body: io.NopCloser(strings.NewReader(antigravityValidationRequiredBody)), Request: req}, nil
 				}
@@ -130,6 +145,9 @@ func TestAntigravity401RefreshValidationRequiredHoldsAccount(t *testing.T) {
 				errFirst = vrRun(t, mgr, model, "sess-401v-1", true)
 			} else {
 				_, errFirst = mgr.Execute(t.Context(), []string{"antigravity"}, req, opts)
+			}
+			if tc.renewThenChallenge && aFreshCalls != 1 {
+				t.Fatalf("retried with the renewed bearer %d times, want one", aFreshCalls)
 			}
 			if tc.bound || tc.pinned {
 				if !cliproxyauth.IsAntigravityValidationRequiredError(errFirst) || bCalls != 0 {

@@ -1152,17 +1152,18 @@ type requestAuthIDSet struct {
 	mu  sync.Mutex
 	ids map[string]struct{}
 
-	dispatched             map[string]dispatchedAuthInfo
-	verifiedScrubbingIDs   map[string]struct{}
-	executedIDs            map[string]struct{}
-	creditsEligibleIDs     map[string]struct{}
-	provider               string
-	credential             *Auth
-	antigravityCredentials map[string]*Auth
-	boundRequestMaterial   bool
-	signedRequestMaterial  bool
-	allowOrdinaryFailover  bool
-	antigravityRenewals    int
+	dispatched               map[string]dispatchedAuthInfo
+	verifiedScrubbingIDs     map[string]struct{}
+	executedIDs              map[string]struct{}
+	creditsEligibleIDs       map[string]struct{}
+	provider                 string
+	credential               *Auth
+	antigravityCredentials   map[string]*Auth
+	boundRequestMaterial     bool
+	signedRequestMaterial    bool
+	allowOrdinaryFailover    bool
+	antigravityRenewals      int
+	antigravityRenewalLocked bool
 }
 
 func (s *requestAuthIDSet) add(authID string) {
@@ -1341,7 +1342,7 @@ func (s *requestAuthIDSet) ordinaryFailoverAllowed() bool {
 }
 
 func (s *requestAuthIDSet) ordinaryFailoverAllowedLocked() bool {
-	return s.allowOrdinaryFailover && s.antigravityRenewals == 0
+	return s.allowOrdinaryFailover && s.antigravityRenewals == 0 && !s.antigravityRenewalLocked
 }
 
 func committedAntigravityCredentialID(ctx context.Context) string {

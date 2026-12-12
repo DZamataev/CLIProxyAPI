@@ -675,6 +675,7 @@ func allowAntigravityUnboundFailoverOnRevokedGrant(ctx context.Context) {
 		attempts.mu.Lock()
 		if !attempts.boundRequestMaterial && !attempts.signedRequestMaterial {
 			attempts.allowOrdinaryFailover = true
+			attempts.antigravityRenewalLocked = false
 		} else {
 			attempts.allowOrdinaryFailover = false
 		}
@@ -725,7 +726,8 @@ func LockAntigravityRequestCredential(ctx context.Context) {
 }
 
 // BeginAntigravityRequestCredentialRenewal locks rotation during a 401 renewal.
-// The caller keeps the 401 lock unless renewal returns a validation challenge.
+// A lock kept after renewal is tracked separately so a validation challenge on
+// the renewed request can release it without affecting request ownership.
 func BeginAntigravityRequestCredentialRenewal(ctx context.Context) func(keepLocked bool) {
 	attempts := requestAttemptedAuthsFromContext(ctx)
 	if attempts == nil {
@@ -739,8 +741,20 @@ func BeginAntigravityRequestCredentialRenewal(ctx context.Context) func(keepLock
 		defer attempts.mu.Unlock()
 		attempts.antigravityRenewals--
 		if keepLocked {
-			attempts.allowOrdinaryFailover = false
+			attempts.antigravityRenewalLocked = true
 		}
+	}
+}
+
+func releaseAntigravityRenewalLockForValidation(ctx context.Context, authID string) {
+	attempts := requestAttemptedAuthsFromContext(ctx)
+	if attempts == nil {
+		return
+	}
+	attempts.mu.Lock()
+	defer attempts.mu.Unlock()
+	if attempts.credential != nil && attempts.credential.ID == authID && isAntigravityProvider(attempts.provider) {
+		attempts.antigravityRenewalLocked = false
 	}
 }
 

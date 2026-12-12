@@ -3098,6 +3098,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 	}
 	m.mu.Unlock()
 	releaseMutation()
+	if !result.Success && antigravityValidationHoldFor(authSnapshot, result.Error) {
+		if _, held := antigravityValidationHoldOf(authSnapshot, now); held {
+			releaseAntigravityRenewalLockForValidation(ctx, authSnapshot.ID)
+		}
+	}
 	if m.scheduler != nil && authSnapshot != nil {
 		credentialScopedResult := result.CredentialScope || scheduleUnauthorizedRefresh || releasedCredentialQuota || terminalAntigravityGrant
 		var targetModels []string
