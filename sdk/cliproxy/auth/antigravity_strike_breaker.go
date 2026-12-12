@@ -46,8 +46,12 @@ type antigravityStrikeState struct {
 	lastStrikeAt      time.Time
 	// countedSeq is the execution sequence issued when the last strike was counted: a
 	// result of a dispatch up to it predates that strike and does not count again.
-	countedSeq   uint64
+	countedSeq uint64
+	// breakerUntil ends the window in which the revalidator may not release the pair early.
 	breakerUntil time.Time
+	// holdUntil is the quota deadline the trip set (at least antigravityStrikeHold); the paid
+	// credits admission refuses the pair only until then (D3), not for the whole window.
+	holdUntil time.Time
 }
 
 // isAntigravityStrikeResult reports whether a result the cooldown writer is applying is a
@@ -105,7 +109,7 @@ func (m *Manager) antigravityStrikeThreshold() (float64, bool) {
 // recordAntigravityStrikeLocked counts a strike result for (auth, key) and reports whether
 // it tripped the breaker. Caller holds the auth mutation lock and m.mu (the cooldown
 // writer), never antigravityQuotaMu.
-func (m *Manager) recordAntigravityStrikeLocked(auth *Auth, key string, seq uint64, now time.Time) bool {
+func (m *Manager) recordAntigravityStrikeLocked(auth *Auth, key string, seq uint64, now, deadline time.Time) bool {
 	threshold, active := m.antigravityStrikeThreshold()
 	if !active || strings.TrimSpace(key) == "" {
 		return false
@@ -140,6 +144,10 @@ func (m *Manager) recordAntigravityStrikeLocked(auth *Auth, key string, seq uint
 	}
 	state.count = 0
 	state.breakerUntil = now.Add(antigravityStrikeWindow)
+	state.holdUntil = now.Add(antigravityStrikeHold)
+	if deadline.After(state.holdUntil) {
+		state.holdUntil = deadline
+	}
 	// auth_index (an opaque hash, as in the management panel), never the file name or email.
 	authIndex := strings.TrimSpace(auth.Index)
 	if authIndex == "" {
@@ -157,7 +165,11 @@ func (m *Manager) applyAntigravityStrikeLocked(auth *Auth, key string, state *Mo
 	if state == nil || !isAntigravityStrikeResult(auth, result, disableCooling) {
 		return
 	}
-	if !m.recordAntigravityStrikeLocked(auth, key, result.ExecutionSeq, now) {
+	deadline := state.NextRetryAfter
+	if state.Quota.NextRecoverAt.After(deadline) {
+		deadline = state.Quota.NextRecoverAt
+	}
+	if !m.recordAntigravityStrikeLocked(auth, key, result.ExecutionSeq, now, deadline) {
 		return
 	}
 	hold := now.Add(antigravityStrikeHold)
@@ -200,12 +212,13 @@ func (m *Manager) antigravityStrikeBreakerActiveLocked(auth *Auth, key string, n
 	return state != nil && state.credentialVersion == auth.CredentialVersion && state.breakerUntil.After(now)
 }
 
-// antigravityStrikeBreakerActiveForModel reports whether the breaker window of auth's state
-// for model is active (the ModelStates key matched like existingModelState does). Per D3 a
-// tripped pair is quota exhaustion evidence, so the paid credits admission refuses it for
-// the window even after a later non-strike error replaced its LastError. Caller holds no
-// lock or m.mu, never antigravityQuotaMu.
-func (m *Manager) antigravityStrikeBreakerActiveForModel(auth *Auth, model string, now time.Time) bool {
+// antigravityStrikeHoldActiveForModel reports whether the quota hold a trip set on auth's
+// state for model is still running (the ModelStates key matched like existingModelState
+// does). Per D3 a tripped pair is quota exhaustion evidence, so the paid credits admission
+// refuses it until then, even after a later non-strike error replaced its LastError; after
+// the hold ordinary paid rules apply again (the 2 h window binds only the revalidator).
+// Caller holds no lock or m.mu, never antigravityQuotaMu.
+func (m *Manager) antigravityStrikeHoldActiveForModel(auth *Auth, model string, now time.Time) bool {
 	if m == nil || auth == nil {
 		return false
 	}
@@ -217,7 +230,7 @@ func (m *Manager) antigravityStrikeBreakerActiveForModel(auth *Auth, model strin
 		return false
 	}
 	for stateKey, state := range record.strikes {
-		if state == nil || state.credentialVersion != auth.CredentialVersion || !state.breakerUntil.After(now) {
+		if state == nil || state.credentialVersion != auth.CredentialVersion || !state.holdUntil.After(now) {
 			continue
 		}
 		if stateKey == key || (lookup != "" && modelStateLookupKey(auth, stateKey) == lookup) {

@@ -374,20 +374,7 @@ func TestAntigravityStrikeBreakerStaleSuccessKeepsSeries(t *testing.T) {
 func TestAntigravityStrikeBreakerTrippedPairGetsNoCredits(t *testing.T) {
 	const model = "claude-sonnet-4-6" // family 3p
 	const tripped, sibling = "ag-strike-credits-a", "ag-strike-credits-b"
-	previousBudget := antigravityQuotaFetchBudget
-	antigravityQuotaFetchBudget = 0
-	t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
-	manager, _ := newAGQuotaTestManager(t, agQuotaSummaryHandler(`{"groups":[{"buckets":[{"bucketId":"3p-weekly","remainingFraction":0.9},{"bucketId":"gemini-weekly","remainingFraction":0.9}]}]}`))
-	manager.SetConfig(&internalconfig.Config{
-		QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
-		Antigravity:   internalconfig.AntigravityConfig{QuotaRevalidateInterval: "15m", QuotaRevalidateMinCooldown: "0"},
-	})
-	for _, id := range []string{tripped, sibling} {
-		registerAGReserveAuth(t, manager, id, []string{model}, nil)
-		SetAntigravityCreditsHint(id, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: time.Now()})
-		cid := id
-		t.Cleanup(func() { SetAntigravityCreditsHint(cid, AntigravityCreditsHint{}) })
-	}
+	manager := newAGStrikeCreditsManager(t, model, tripped, sibling)
 	agStrikeSummary(t, manager, tripped)
 	inFlight := manager.nextExecutionSeq()
 	for i := 0; i < antigravityStrikeLimit; i++ {
@@ -444,5 +431,68 @@ func TestAntigravityStrikeBreakerTripLogHidesFileName(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("no trip line logged")
+	}
+}
+
+// newAGStrikeCreditsManager has credits on, quota-revalidate on, an optimistic summary for
+// the 3p and gemini families and paid-eligible auths ids registered for model.
+func newAGStrikeCreditsManager(t *testing.T, model string, ids ...string) *Manager {
+	t.Helper()
+	previousBudget := antigravityQuotaFetchBudget
+	antigravityQuotaFetchBudget = 0
+	t.Cleanup(func() { antigravityQuotaFetchBudget = previousBudget })
+	manager, _ := newAGQuotaTestManager(t, agQuotaSummaryHandler(`{"groups":[{"buckets":[{"bucketId":"3p-weekly","remainingFraction":0.9},{"bucketId":"gemini-weekly","remainingFraction":0.9}]}]}`))
+	manager.SetConfig(&internalconfig.Config{
+		QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true},
+		Antigravity:   internalconfig.AntigravityConfig{QuotaRevalidateInterval: "15m", QuotaRevalidateMinCooldown: "0"},
+	})
+	for _, id := range ids {
+		registerAGReserveAuth(t, manager, id, []string{model}, nil)
+		SetAntigravityCreditsHint(id, AntigravityCreditsHint{Known: true, Available: true, UpdatedAt: time.Now()})
+		cid := id
+		t.Cleanup(func() { SetAntigravityCreditsHint(cid, AntigravityCreditsHint{}) })
+	}
+	return manager
+}
+
+const agStrikeCapacity503 = `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`
+
+// Review T2-R2-2: the paid veto lasts only as long as the trip's own quota hold. After it
+// ran out, a capacity 503 of that pair follows the ordinary paid rules again, while the
+// revalidator still may not release the pair early for the rest of the 2 h window.
+func TestAntigravityStrikeBreakerPaidVetoEndsWithTheHold(t *testing.T) {
+	const model = "claude-sonnet-4-6"
+	const a = "ag-strike-paid-hold"
+	manager := newAGStrikeCreditsManager(t, model, a)
+	agStrikeSummary(t, manager, a)
+	for i := 0; i < antigravityStrikeLimit; i++ {
+		agStrikeResult(manager, a, model, http.StatusTooManyRequests, agStrikeQuota, time.Minute, nil)
+	}
+	state, _ := agStrikeState(manager, a, model)
+	if !state.breakerUntil.After(time.Now()) || state.holdUntil.Sub(time.Now()) < antigravityStrikeHold-time.Minute {
+		t.Fatalf("fixture: trip state %+v", state)
+	}
+	// The 15 min hold runs out naturally (explicit timestamps, no sleep).
+	past := time.Now().Add(-time.Second)
+	agStrikeEdit(manager, a, model, func(s *antigravityStrikeState) { s.holdUntil = past })
+	manager.mu.Lock()
+	ms := manager.auths[a].ModelStates[model]
+	ms.NextRetryAfter, ms.Quota.NextRecoverAt = past, past
+	manager.mu.Unlock()
+	agStrikeResult(manager, a, model, http.StatusServiceUnavailable, agStrikeCapacity503, 5*time.Second, nil)
+
+	candidates, errCandidates := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), model, cliproxyexecutor.Options{})
+	if errCandidates != nil || len(candidates) != 1 || candidates[0].auth.ID != a {
+		t.Fatalf("credits candidates = %d (%v), want the pair back under ordinary paid rules", len(candidates), errCandidates)
+	}
+	auth, _ := manager.GetByID(a)
+	if errCheck := CheckAntigravityDirectCreditsModel(manager.withAntigravityModelState(context.Background(), auth), auth, model, time.Now()); errCheck != nil {
+		t.Fatalf("live paid admission after the hold: %v", errCheck)
+	}
+	manager.mu.RLock()
+	vetoed := manager.antigravityStrikeBreakerActiveLocked(auth, model, time.Now())
+	manager.mu.RUnlock()
+	if !vetoed {
+		t.Fatal("the revalidator veto ended with the hold instead of the 2 h window")
 	}
 }

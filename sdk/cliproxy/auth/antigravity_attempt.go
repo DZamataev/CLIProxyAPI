@@ -126,8 +126,8 @@ func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model strin
 			}
 		}
 	}
-	// homelab: a pair inside its strike-breaker window gets no paid credits (D3).
-	if (useCredits || directCredits) && manager.antigravityStrikeBreakerActiveForModel(auth, model, now) {
+	// homelab: a pair inside its strike-breaker quota hold gets no paid credits (D3).
+	if (useCredits || directCredits) && manager.antigravityStrikeHoldActiveForModel(auth, model, now) {
 		recordAntigravityAttemptedModel(ctx, auth.ID, model)
 		return &Error{Message: "selected Antigravity model is held by the strike breaker", HTTPStatus: http.StatusTooManyRequests}
 	}
