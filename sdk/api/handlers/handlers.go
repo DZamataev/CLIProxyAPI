@@ -647,7 +647,13 @@ func (h *BaseAPIHandler) beginAntigravityReplayGuard(ctx context.Context, operat
 		payload = req.Payload
 	}
 	requestPath, _ := opts.Metadata[coreexecutor.RequestPathMetadataKey].(string)
-	key := coreauth.AntigravityReplayKey(callerScope, operation, entryProtocol, requestPath, opts.Alt, requestedModel, opts.SourceFormat.String(), payload)
+	executionModel := strings.TrimSpace(req.Model)
+	selectionModel, _ := opts.Metadata[coreexecutor.AuthSelectionModelMetadataKey].(string)
+	selectionModel = strings.TrimSpace(selectionModel)
+	if selectionModel == "" {
+		selectionModel = executionModel
+	}
+	key := coreauth.AntigravityReplayKey(callerScope, operation, entryProtocol, requestPath, opts.Alt, requestedModel, opts.SourceFormat.String(), payload, executionModel, selectionModel)
 	guard := h.antigravityReplayGuard()
 	if remaining, firstHit, hit := guard.Check(key); hit {
 		if firstHit {

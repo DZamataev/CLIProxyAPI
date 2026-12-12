@@ -297,11 +297,16 @@ func IsAntigravityCredentialBoundRequest(sourceFormat sdktranslator.Format, payl
 }
 
 // AntigravityReplayKey is the field-delimited sha256 identifying a repeat of the
-// same request by the same caller over the same route.
-func AntigravityReplayKey(callerScope, operation, entryProtocol, requestPath, alt, requestedModel, sourceFormat string, payload []byte) string {
+// same request by the same caller over the same route. Resolved models identify
+// the execution and selection targets when routing can change them.
+func AntigravityReplayKey(callerScope, operation, entryProtocol, requestPath, alt, requestedModel, sourceFormat string, payload []byte, resolvedModels ...string) string {
 	h := sha256.New()
 	var size [8]byte
-	for _, field := range [][]byte{[]byte(callerScope), []byte(operation), []byte(entryProtocol), []byte(requestPath), []byte(alt), []byte(requestedModel), []byte(sourceFormat), payload} {
+	fields := [][]byte{[]byte(callerScope), []byte(operation), []byte(entryProtocol), []byte(requestPath), []byte(alt), []byte(requestedModel), []byte(sourceFormat), payload}
+	for _, model := range resolvedModels {
+		fields = append(fields, []byte(model))
+	}
+	for _, field := range fields {
 		binary.BigEndian.PutUint64(size[:], uint64(len(field)))
 		h.Write(size[:])
 		h.Write(field)

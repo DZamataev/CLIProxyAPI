@@ -18,6 +18,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
@@ -414,5 +415,34 @@ func TestAntigravityReplayGuard_BypassWhenRequestInterceptorsActive(t *testing.T
 	}
 	if _, msg := begin(optsFor()); msg == nil {
 		t.Fatal("the control repeat without interceptors was not guarded")
+	}
+}
+
+type replayGuardModelRouter struct{ model string }
+
+func (*replayGuardModelRouter) HasModelRouters() bool { return true }
+
+func (r *replayGuardModelRouter) RouteModel(context.Context, pluginapi.ModelRouteRequest) (pluginapi.ModelRouteResponse, bool) {
+	return pluginapi.ModelRouteResponse{
+		Handled: true, TargetKind: pluginapi.ModelRouteTargetProvider,
+		Target: "antigravity", TargetModel: r.model,
+	}, true
+}
+
+func TestAntigravityReplayGuard_ScopesBlockToResolvedModel(t *testing.T) {
+	f := newReplayGuardFixture(t, &replayGuardAntigravityExecutor{fail429: 2}, replayGuardConfig("60s"), 0)
+	router := &replayGuardModelRouter{model: f.model}
+	f.handler.ModelRouterHost = router
+	ctx := replayGuardRequestContext("client-1", "/v1/chat/completions")
+	const body = `{"messages":[{"role":"user","content":"hi"}]}`
+	if first := f.unary(ctx, "public-alias", body); first == nil || first.StatusCode != 429 || isReplayGuardHit(first) {
+		t.Fatalf("setup failed to record upstream 429: %+v", first)
+	}
+	if repeat := f.unary(ctx, "public-alias", body); !isReplayGuardHit(repeat) {
+		t.Fatalf("repeat on the same target = %+v, want a replay-guard hit", repeat)
+	}
+	router.model = f.model2
+	if repeat := f.unary(ctx, "public-alias", body); repeat != nil {
+		t.Fatalf("the healthy resolved model received %+v", repeat)
 	}
 }
