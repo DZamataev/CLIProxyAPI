@@ -232,33 +232,46 @@ func TestAntigravityValidationHold_SuccessfulSummaryLifts(t *testing.T) {
 }
 
 func TestAntigravityValidationHold_ValidationRequiredSummaryKeepsAndRenews(t *testing.T) {
-	manager, _, server := newAGVRManager(t)
-	server.set(http.StatusForbidden, agVRBody)
-	agVRRegister(t, manager, "ag-vr-keep")
-	agVRFail(manager, "ag-vr-keep", agVRModel, agVRBody)
-	agVRAge(t, manager, "ag-vr-keep", 5*time.Hour)
-	before := agVRDeadline(t, manager, "ag-vr-keep")
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"http_403", http.StatusForbidden, agVRBody},
+		{"in_band_403", http.StatusOK, agVRBody},
+		{"in_band_permission_denied", http.StatusOK, strings.Replace(agVRBody, `"code":403,`, "", 1)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager, _, server := newAGVRManager(t)
+			server.set(tc.status, tc.body)
+			agVRRegister(t, manager, "ag-vr-keep")
+			agVRFail(manager, "ag-vr-keep", agVRModel, agVRBody)
+			agVRAge(t, manager, "ag-vr-keep", 5*time.Hour)
+			before := agVRDeadline(t, manager, "ag-vr-keep")
 
-	manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
-	if calls := server.calls.Load(); calls != 1 {
-		t.Fatalf("summary calls = %d, want 1", calls)
-	}
-	after := agVRDeadline(t, manager, "ag-vr-keep")
-	if !after.After(before.Add(4 * time.Hour)) {
-		t.Fatalf("deadline %v → %v, want renewed to the check + %s", before, after, antigravityValidationHoldTTL)
-	}
-	held := agVRAuth(t, manager, "ag-vr-keep")
-	if !agVRBlockedAt(held, time.Now().Add(antigravityValidationHoldTTL-time.Minute)) {
-		t.Fatal("renewed hold does not cover every model")
-	}
-	if held.StatusMessage != antigravityValidationHoldStatus {
-		t.Fatalf("StatusMessage = %q", held.StatusMessage)
-	}
+			manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
+			if calls := server.calls.Load(); calls != 1 {
+				t.Fatalf("summary calls = %d, want 1", calls)
+			}
+			after := agVRDeadline(t, manager, "ag-vr-keep")
+			if !after.After(before.Add(4 * time.Hour)) {
+				t.Fatalf("deadline %v → %v, want renewed to the check + %s", before, after, antigravityValidationHoldTTL)
+			}
+			held := agVRAuth(t, manager, "ag-vr-keep")
+			if !agVRBlockedAt(held, time.Now().Add(antigravityValidationHoldTTL-time.Minute)) {
+				t.Fatal("renewed hold does not cover every model")
+			}
+			if held.StatusMessage != antigravityValidationHoldStatus {
+				t.Fatalf("StatusMessage = %q", held.StatusMessage)
+			}
 
-	// The renewal is a fresh hold start: the next check waits a full recheck again.
-	manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
-	if calls := server.calls.Load(); calls != 1 {
-		t.Fatalf("summary calls after the renewal = %d, want still 1", calls)
+			// The renewal is a fresh hold start: the next check waits a full recheck again.
+			manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
+			if calls := server.calls.Load(); calls != 1 {
+				t.Fatalf("summary calls after the renewal = %d, want still 1", calls)
+			}
+		})
 	}
 }
 

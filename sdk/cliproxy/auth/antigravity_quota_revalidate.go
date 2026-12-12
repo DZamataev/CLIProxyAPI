@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/misc"
 	log "github.com/sirupsen/logrus"
@@ -425,16 +426,21 @@ func (m *Manager) fetchAntigravityQuotaBuckets(ctx context.Context, auth *Auth, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	data, errRead := io.ReadAll(io.LimitReader(resp.Body, antigravityQuotaSummaryMaxBytes))
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		if resp.StatusCode == http.StatusForbidden && isAntigravityValidationRequiredError(&Error{HTTPStatus: resp.StatusCode, Message: string(data)}) {
-			return nil, antigravityQuotaValidationRequiredError{} // the body itself is never kept
+	status := resp.StatusCode
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		if errRead != nil {
+			return nil, fmt.Errorf("read quota summary: %w", errRead)
 		}
-		return nil, antigravityQuotaStatusError(resp.StatusCode)
+		if rpcErr, hasErr := antigravity.ParseGoogleInBandRPCError(data); hasErr {
+			status = antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
+		} else {
+			return parseAntigravityQuotaBuckets(data)
+		}
 	}
-	if errRead != nil {
-		return nil, fmt.Errorf("read quota summary: %w", errRead)
+	if status == http.StatusForbidden && isAntigravityValidationRequiredError(&Error{HTTPStatus: status, Message: string(data)}) {
+		return nil, antigravityQuotaValidationRequiredError{} // the body itself is never kept
 	}
-	return parseAntigravityQuotaBuckets(data)
+	return nil, antigravityQuotaStatusError(status)
 }
 
 var errAntigravityQuotaDecode = errors.New("decode quota summary")
