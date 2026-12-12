@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
@@ -344,7 +345,11 @@ func (e *antigravityReplayGuardError) seconds() int64 {
 }
 
 func (e *antigravityReplayGuardError) Error() string {
-	return fmt.Sprintf(`{"error":{"code":%q,"message":"every Antigravity account refused this identical request with 429; retry after %d seconds","reset_seconds":%d}}`, AntigravityReplayGuardErrorCode, e.seconds(), e.seconds())
+	doc := ojson.NewDoc([]byte("{}"))
+	_ = doc.Set("error.code", AntigravityReplayGuardErrorCode)
+	_ = doc.Set("error.message", fmt.Sprintf("every Antigravity account refused this identical request with 429; retry after %d seconds", e.seconds()))
+	_ = doc.Set("error.reset_seconds", e.seconds())
+	return doc.String()
 }
 
 func (e *antigravityReplayGuardError) StatusCode() int { return http.StatusTooManyRequests }

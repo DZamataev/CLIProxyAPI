@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/google/uuid"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -422,7 +422,14 @@ func TestAntigravityReplayGuardError_LocalTooManyRequests(t *testing.T) {
 	if got := SafeResponseHeaders(err).Get("Retry-After"); got != "13" {
 		t.Fatalf("Retry-After = %q, want whole remaining seconds 13", got)
 	}
-	if !strings.Contains(err.Error(), `"code":"antigravity_replay_guard"`) {
-		t.Fatalf("error body %s lacks the antigravity_replay_guard code", err.Error())
+	body := []byte(err.Error())
+	if !ojson.ValidBytes(body) {
+		t.Fatalf("error body %s is not valid JSON", body)
+	}
+	if got := ojson.GetBytes(body, "error.code").String(); got != AntigravityReplayGuardErrorCode {
+		t.Fatalf("error.code = %q, want %s", got, AntigravityReplayGuardErrorCode)
+	}
+	if got := ojson.GetBytes(body, "error.reset_seconds").Int(); got != 13 {
+		t.Fatalf("error.reset_seconds = %d, want 13", got)
 	}
 }
