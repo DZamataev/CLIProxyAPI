@@ -91,6 +91,7 @@ func TestIsAntigravityQuotaExhausted429PrefersTypedReason(t *testing.T) {
 	}{
 		{"typed_quota_exhausted", `{"error":{"code":429,"message":"Individual quota reached.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"QUOTA_EXHAUSTED"}]}}`, true},
 		{"typed_rate_limit_generic_message", `{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`, false},
+		{"typed_rate_limit_individual_quota_reached", `{"error":{"code":429,"message":"Individual quota reached. Resets in 2h.","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`, true},
 		{"untyped_quota_text_fallback", `{"error":{"code":429,"message":"You have exhausted your daily quota on this model."}}`, true},
 	}
 	for _, tc := range cases {

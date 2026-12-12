@@ -2430,11 +2430,11 @@ func isAntigravityQuotaExhausted429(provider string, err error) bool {
 				return true
 			}
 		}
-		// A typed reason (RATE_LIMIT_EXCEEDED, MODEL_CAPACITY_EXHAUSTED, …) decides; Google's
-		// generic message ("Resource has been exhausted (e.g. check quota)") counts only
-		// when the error carries none.
+		// With a typed reason (RATE_LIMIT_EXCEEDED, MODEL_CAPACITY_EXHAUSTED, …) only explicit
+		// hard-quota wording ("Individual quota reached", daily quota) still counts; Google's
+		// generic "Resource has been exhausted (e.g. check quota)" defers to the reason.
 		if len(rpcErr.ErrorInfoReasons) > 0 {
-			return false
+			return hasAntigravityHardQuotaMessageText(rpcErr.Message)
 		}
 		body = rpcErr.Message
 	} else if body == "" {
