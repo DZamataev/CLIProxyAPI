@@ -371,3 +371,27 @@ func TestClaudeCooldownPreservesUpstreamResetTextWhileAppendingRetryAfter(t *tes
 		t.Fatalf("error.message = %q, want %q", got, wantMessage)
 	}
 }
+
+func TestClaudeReplayGuardErrorKeepsCode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	handler := NewClaudeCodeAPIHandler(&handlers.BaseAPIHandler{})
+	handler.WriteErrorResponse(c, &interfaces.ErrorMessage{
+		StatusCode: http.StatusTooManyRequests,
+		Error:      coreauth.NewAntigravityReplayGuardError(20 * time.Second),
+	})
+	if recorder.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", recorder.Code)
+	}
+	if got := recorder.Header().Get("Retry-After"); got != "20" {
+		t.Fatalf("Retry-After = %q, want 20", got)
+	}
+	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.details.error_code").String(); got != coreauth.AntigravityReplayGuardErrorCode {
+		t.Fatalf("error.details.error_code = %q, want %s; body %s", got, coreauth.AntigravityReplayGuardErrorCode, recorder.Body.String())
+	}
+	if got := ojson.GetBytesNoCopy(recorder.Body.Bytes(), "error.type").String(); got != "rate_limit_error" {
+		t.Fatalf("error.type = %q, want rate_limit_error", got)
+	}
+}

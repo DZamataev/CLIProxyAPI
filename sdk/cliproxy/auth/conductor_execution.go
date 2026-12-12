@@ -41,12 +41,12 @@ func (m *Manager) newUpstreamAttemptContext(ctx context.Context) context.Context
 	if RequestScopedErrorConfigFromContext(ctx) == nil {
 		ctx = WithRequestScopedErrorConfig(ctx, m.runtimeConfigSnapshot())
 	}
-	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
+	return withAntigravityReplayAttempt(cliproxyexecutor.WithUpstreamAttemptTracker(ctx))
 }
 
 func newUpstreamAttemptContext(ctx context.Context) context.Context {
 	ctx = logging.WithFreshResponseHeadersHolder(ctx)
-	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
+	return withAntigravityReplayAttempt(cliproxyexecutor.WithUpstreamAttemptTracker(ctx))
 }
 
 func claudeOAuthRequestCancellation(ctx context.Context, auth *Auth, err error) error {
@@ -165,7 +165,9 @@ func markUpstreamExecutionAttemptFromContext(ctx context.Context, err error) err
 	if err == nil || !cliproxyexecutor.UpstreamAttempted(ctx) {
 		return err
 	}
-	return markUpstreamExecutionAttemptWithProvider(err, upstreamAttemptProviderFromContext(ctx))
+	marked := markUpstreamExecutionAttemptWithProvider(err, upstreamAttemptProviderFromContext(ctx))
+	noteAntigravityReplayAttemptError(ctx, marked)
+	return marked
 }
 
 type attemptProviderError struct {
@@ -615,6 +617,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			}
 		}
 		lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
+		replayCandidate := antigravityReplayCandidateOf(ctx, lastErr)
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
@@ -633,6 +636,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 			}
 		}
 		lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
+		m.settleAntigravityReplayCall(ctx, replayCandidate, lastErr, normalized, retryModel, opts, !terminalRoundRejectedByScheduler && !continuitySession.terminated && !pinnedThread)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}
@@ -990,6 +994,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if preferredUpstreamErr != nil && !isDirectStreamTerminalError(lastErr) && (!m.HomeEnabled() || isHomeRetryRoundExhausted(lastErr) || (!hasUpstreamExecutionAttempt(lastErr) && committedAntigravityCredentialID(ctx) != "")) {
 			lastErr = preferredExecutionAttemptError(lastErr, preferredUpstreamErr)
 		}
+		replayCandidate := antigravityReplayCandidateOf(ctx, lastErr)
 		lastErrProvider := attemptProviderFromError(lastErr)
 		lastErr = unwrapExecutionBoundaryError(lastErr)
 		lastErr = m.normalizeSessionAffinityNeverTerminalError(lastErr, normalized, retryModel, opts)
@@ -1015,6 +1020,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 		if !m.HomeEnabled() {
 			lastErr = m.annotatePoolCooldownTerminalErrorWithAttempted(ctx, normalized, retryModel, opts, lastErr, selectionCooldownDeadline, attemptedAuths)
 		}
+		m.settleAntigravityReplayCall(ctx, replayCandidate, lastErr, normalized, retryModel, opts, !terminalRoundRejectedByScheduler && !continuitySession.terminated && !pinnedThread)
 		if pinnedThread {
 			lastErr = claudeThreadReplayError(lastErr)
 		}
@@ -1283,6 +1289,7 @@ func recordRequestDispatchedAuth(ctx context.Context, provider string, executor 
 
 func recordRequestExecutedAuth(ctx context.Context, authID string) {
 	requestAttemptedAuthsFromContext(ctx).addExecuted(authID)
+	markAntigravityReplayBusinessSend(ctx)
 }
 
 func signedAntigravityFailoverRestrictedToAntigravity(ctx context.Context) bool {

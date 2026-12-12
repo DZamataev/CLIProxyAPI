@@ -606,6 +606,15 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		execOptions.homeLocalExecutor = grant
 		return h.streamWithPluginExecutor(ctx, entryProtocol, responseProtocol, grant.Model, originalRequestedModel, rawJSON, alt, grant.Plugin, execOptions)
 	}
+	// The replay guard sits outside the bootstrap retries below, so they are never suppressed.
+	replayGuard, replayHit := h.beginAntigravityReplayGuard(ctx, "stream", entryProtocol, originalRequestedModel, providers, req, opts, execOptions)
+	if replayHit != nil {
+		lifecycle.completeError(ctx, replayHit)
+		errChan := make(chan *interfaces.ErrorMessage, 1)
+		errChan <- replayHit
+		close(errChan)
+		return nil, nil, errChan
+	}
 	ctx = coreauth.WithRequestContinuitySession(enrichContextWithSessionHierarchy(ctx, opts.Headers, req.Payload, opts.Metadata))
 	notifyExecutionPoolTarget(ctx, ExecutionPoolTarget{
 		Ctx:       stdctx.WithoutCancel(ctx),
@@ -613,10 +622,12 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		Model:     normalizedModel,
 		Options:   cloneExecutionPoolOptions(opts),
 	})
-	streamResult, err := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
+	streamCtx, replayCall := replayGuard.call(ctx)
+	streamResult, err := h.AuthManager.ExecuteStream(streamCtx, providers, req, opts)
 	if err != nil {
 		err = enrichAuthSelectionError(err, providers, normalizedModel)
 		errMsg := executionErrorMessage(err)
+		replayGuard.record(replayCall.Evidence(), errMsg)
 		lifecycle.completeError(ctx, errMsg)
 		errChan := make(chan *interfaces.ErrorMessage, 1)
 		errChan <- errMsg
@@ -851,6 +862,8 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 	}
 
+	// Evidence of an earlier bootstrap attempt counts when a retry only met the cooldown it left.
+	var earlierReplayEvidence *coreauth.AntigravityReplayEvidence
 	maxBootstrapRetries := StreamingBootstrapRetries(h.CurrentConfig())
 	if h.AuthManager.HomeEnabled() {
 		maxBootstrapRetries = 0
@@ -875,7 +888,12 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			}
 		}
 		bootstrapRetries++
-		retryResult, retryErr := h.AuthManager.ExecuteStream(ctx, providers, req, opts)
+		if evidence := replayCall.Evidence(); evidence != nil {
+			earlierReplayEvidence = evidence
+		}
+		var retryCtx stdctx.Context
+		retryCtx, replayCall = replayGuard.call(ctx)
+		retryResult, retryErr := h.AuthManager.ExecuteStream(retryCtx, providers, req, opts)
 		if retryErr != nil {
 			originalBootstrapErr := executionErrorMessage(bootstrapStreamErr)
 			if isAuthSelectionUnavailable(retryErr) && originalBootstrapErr.StatusCode >= http.StatusInternalServerError {
@@ -910,6 +928,14 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 			close(closed)
 			chunks = closed
 		}
+	}
+	if bootstrapErr != nil {
+		// Nothing has reached the client yet: bootstrapErr is the whole response.
+		replayEvidence := replayCall.Evidence()
+		if replayEvidence == nil && replayCall.EndedOnLocalCooldown() {
+			replayEvidence = earlierReplayEvidence
+		}
+		replayGuard.record(replayEvidence, bootstrapErr)
 	}
 
 	upstreamHeaders := downstreamHeadersAfterInterceptors(baseStreamHeaders, rawStreamHeaders, passthroughHeadersEnabled)

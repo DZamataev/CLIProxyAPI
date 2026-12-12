@@ -590,6 +590,9 @@ func (cfg *Config) SanitizeAntigravity() {
 		return
 	}
 	cfg.Antigravity.TOSPauseWindow = strings.TrimSpace(cfg.Antigravity.TOSPauseWindow)
+	if _, warning := cfg.Antigravity.ReplayGuardWindowDuration(); warning != "" {
+		log.Warnf("oauth.providers.antigravity.%s", warning)
+	}
 	cfg.Antigravity.ConnectionPool.IdleConnTimeout = strings.TrimSpace(cfg.Antigravity.ConnectionPool.IdleConnTimeout)
 	cfg.Antigravity.SensitiveWordsReplace = NormalizeSensitiveWordsReplace(cfg.Antigravity.SensitiveWordsReplace)
 	cfg.Antigravity.SensitivePatternsReplace = NormalizeSensitivePatternsReplace(cfg.Antigravity.SensitivePatternsReplace)
