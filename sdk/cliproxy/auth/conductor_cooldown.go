@@ -948,6 +948,16 @@ func (m *Manager) restoreCooldownRecordWithOptionsLocked(record CooldownStateRec
 			}
 		}
 	}
+	hardQuotaUntil := record.AntigravityHardQuotaUntil
+	if hardQuotaUntil.IsZero() && quota.Exceeded && !isWrappedRecord && isAntigravityQuotaExhausted429(auth.Provider, record.LastError) {
+		hardQuotaUntil = quota.NextRecoverAt
+	}
+	if restoredShadow != nil {
+		restoredShadow.antigravityHardQuotaUntil = hardQuotaUntil
+		if hardQuotaUntil.IsZero() && restoredShadow.Quota.Exceeded && isAntigravityQuotaExhausted429(auth.Provider, restoredShadow.LastError) {
+			restoredShadow.antigravityHardQuotaUntil = restoredShadow.Quota.NextRecoverAt
+		}
+	}
 	recordModelNextRetry := record.NextRetryAfter
 	recordModelLastErr := cloneError(record.LastError)
 	recordModelReason := reason
@@ -1051,6 +1061,7 @@ func (m *Manager) restoreCooldownRecordWithOptionsLocked(record CooldownStateRec
 		UpdatedAt:                       updatedAt,
 		forceCooldownUntil:              recordModelForceUntil,
 		quotaForceCooldownUntil:         recordQuotaForceUntil,
+		antigravityHardQuotaUntil:       hardQuotaUntil,
 		nonQuotaCooldownUntil:           recordNonQuotaUntil,
 		nonCapacityCooldownUntil:        recordNonCapacityUntil,
 		nonAuthNonQuotaCooldownUntil:    recordNonAuthNonQuotaUntil,
@@ -1078,6 +1089,7 @@ func (m *Manager) restoreCooldownRecordWithOptionsLocked(record CooldownStateRec
 				UpdatedAt:                       updatedAt,
 				forceCooldownUntil:              recordModelForceUntil,
 				quotaForceCooldownUntil:         recordQuotaForceUntil,
+				antigravityHardQuotaUntil:       hardQuotaUntil,
 				nonQuotaCooldownUntil:           recordNonQuotaUntil,
 				nonCapacityCooldownUntil:        recordNonCapacityUntil,
 				nonAuthNonQuotaCooldownUntil:    recordNonAuthNonQuotaUntil,
@@ -1866,6 +1878,7 @@ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
 		a.Status != b.Status ||
 		a.Reason != b.Reason ||
 		!a.NextRetryAfter.Equal(b.NextRetryAfter) ||
+		!a.AntigravityHardQuotaUntil.Equal(b.AntigravityHardQuotaUntil) ||
 		!a.UpdatedAt.Equal(b.UpdatedAt) ||
 		!cooldownQuotaEqual(a.Quota, b.Quota) {
 		return false
@@ -2063,6 +2076,9 @@ func modelCooldownStateRecord(auth *Auth, model string, state *ModelState, now t
 		NonCapacityCooldownUntil:        modelNonCapacityUntil,
 		NonAuthNonQuotaCooldownUntil:    modelNonAuthNonQuotaUntil,
 		NonAuthNonCapacityCooldownUntil: modelNonAuthNonCapacityUntil,
+	}
+	if deadline := antigravityHardQuotaDeadline(state); deadline.After(now) {
+		record.AntigravityHardQuotaUntil = deadline
 	}
 	if state.credentialQuotaShadow != nil {
 		record.IndependentState = state.credentialQuotaShadow.cloneShallow()
@@ -2577,6 +2593,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 									next, backoffLevel = quotaCooldownAfterFailure(quotaForFailure, now)
 								}
 								credentialNext = next
+								if !result.CredentialScope && next.After(state.antigravityHardQuotaUntil) && isAntigravityQuotaExhausted429(auth.Provider, result.Error) {
+									state.antigravityHardQuotaUntil = next
+								}
 								if isForceResult {
 									if result.RetryAfter != nil || !reusedOpenWindow {
 										ownModelForceDeadline = credentialNext
@@ -3405,6 +3424,10 @@ func mergeModelState(target, source *ModelState) *ModelState {
 	if source.cooldownRecordedSeq > merged.cooldownRecordedSeq {
 		merged.cooldownRecordedSeq = source.cooldownRecordedSeq
 	}
+	merged.antigravityHardQuotaUntil = target.antigravityHardQuotaUntil
+	if source.antigravityHardQuotaUntil.After(merged.antigravityHardQuotaUntil) {
+		merged.antigravityHardQuotaUntil = source.antigravityHardQuotaUntil
+	}
 	merged.forceCooldownUntil = target.forceCooldownUntil
 	if source.forceCooldownUntil.After(merged.forceCooldownUntil) {
 		merged.forceCooldownUntil = source.forceCooldownUntil
@@ -3475,6 +3498,7 @@ func resetModelState(state *ModelState, now time.Time) {
 	state.LastError = nil
 	applyCooldownFields(&state.Quota, QuotaState{})
 	state.cooldownRecordedSeq = 0
+	state.antigravityHardQuotaUntil = time.Time{}
 	state.forceCooldownUntil = time.Time{}
 	state.quotaForceCooldownUntil = time.Time{}
 	state.nonQuotaCooldownUntil = time.Time{}

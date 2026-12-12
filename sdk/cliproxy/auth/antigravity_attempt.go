@@ -133,6 +133,10 @@ func checkAntigravityModelAdmission(ctx context.Context, auth *Auth, model strin
 	}
 	if state := existingModelState(auth, model); state != nil {
 		blocked, _, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
+		if (useCredits || directCredits) && antigravityHardQuotaDeadline(state).After(now) {
+			recordAntigravityAttemptedModel(ctx, auth.ID, model)
+			return &Error{Message: "selected Antigravity model quota is exhausted", HTTPStatus: http.StatusTooManyRequests}
+		}
 		if state.Status == StatusDisabled || (blocked && next.IsZero()) {
 			recordAntigravityAttemptedModel(ctx, auth.ID, model)
 			return &Error{Message: "selected Antigravity model is unavailable", HTTPStatus: http.StatusServiceUnavailable}
@@ -228,6 +232,14 @@ func hasActiveAntigravityCredentialLockout(auth *Auth, now time.Time) bool {
 	return false
 }
 
+func antigravityHardQuotaDeadline(state *ModelState) time.Time {
+	deadline := state.antigravityHardQuotaUntil
+	if shadow := state.credentialQuotaShadow; shadow != nil && shadow.antigravityHardQuotaUntil.After(deadline) {
+		deadline = shadow.antigravityHardQuotaUntil
+	}
+	return deadline
+}
+
 // antigravityCreditsAllowsModelState reports whether a direct Antigravity
 // model's per-model state is eligible for credits fallback. It rejects
 // disabled models, permanent unavailability, active forced cooldowns, and
@@ -236,7 +248,8 @@ func antigravityCreditsAllowsModelState(auth *Auth, state *ModelState, now time.
 	if state == nil {
 		return true
 	}
-	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) || state.nonCapacityCooldownUntil.After(now) {
+	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) || state.nonCapacityCooldownUntil.After(now) ||
+		antigravityHardQuotaDeadline(state).After(now) {
 		return false
 	}
 	isCapacity503 := isActiveCapacity503ModelState(state, now)
@@ -275,7 +288,8 @@ func antigravityCreditsAllowsSwitchedModelState(auth *Auth, state *ModelState, n
 	if state == nil {
 		return true
 	}
-	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) || state.nonCapacityCooldownUntil.After(now) {
+	if state.Status == StatusDisabled || effectiveModelForceUntil(state).After(now) || state.nonCapacityCooldownUntil.After(now) ||
+		antigravityHardQuotaDeadline(state).After(now) {
 		return false
 	}
 	isCapacity503 := isActiveCapacity503ModelState(state, now)

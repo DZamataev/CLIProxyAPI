@@ -526,7 +526,7 @@ func TestAntigravityStrikeBreakerPaidVetoEndsWithTheHold(t *testing.T) {
 	agStrikeEdit(manager, a, model, func(s *antigravityStrikeState) { s.holdUntil = past })
 	manager.mu.Lock()
 	ms := manager.auths[a].ModelStates[model]
-	ms.NextRetryAfter, ms.Quota.NextRecoverAt = past, past
+	ms.NextRetryAfter, ms.Quota.NextRecoverAt, ms.antigravityHardQuotaUntil = past, past, past
 	manager.mu.Unlock()
 	agStrikeResult(manager, a, model, http.StatusServiceUnavailable, agStrikeCapacity503, 5*time.Second, nil)
 

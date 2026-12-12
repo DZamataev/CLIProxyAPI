@@ -190,3 +190,49 @@ func TestAntigravityCreditsLoopSkipsValidationRequiredCandidate(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityPaidCreditsKeepHardQuotaDeadlineAfterRateLimit(t *testing.T) {
+	const model, exhausted, sibling = "claude-sonnet-4-6", "ag-hard-quota-a", "ag-hard-quota-b"
+	manager := newAGStrikeCreditsManager(t, model, exhausted, sibling)
+	store := &agQuotaMemoryStore{}
+	manager.SetCooldownStateStore(store)
+	inFlight := manager.nextExecutionSeq()
+	agStrikeResult(manager, exhausted, model, http.StatusTooManyRequests, agStrikeQuota, time.Hour, nil)
+	hardDeadline := agQuotaState(t, manager, exhausted, model).Quota.NextRecoverAt
+	agStrikeResult(manager, exhausted, model, http.StatusTooManyRequests, agStrikeRateLimit429, 10*time.Minute,
+		func(r *Result) { r.ExecutionSeq = inFlight })
+	agStrikeResult(manager, sibling, model, http.StatusServiceUnavailable, agStrikeCapacity503, time.Second, nil)
+
+	state := agQuotaState(t, manager, exhausted, model)
+	if !state.Quota.NextRecoverAt.Equal(hardDeadline) ||
+		!isAntigravityOwnCreditsQuota429(state.LastError, antigravityCreditsRetryHintFromError(state.LastError)) {
+		t.Fatalf("fixture: wanted retained quota deadline with a credits-eligible latest error, got %+v", state)
+	}
+	ctx := context.Background()
+	candidates, errCandidates := manager.findAllAntigravityCreditsCandidateAuths(ctx, model, cliproxyexecutor.Options{})
+	if errCandidates != nil || len(candidates) != 1 || candidates[0].auth.ID != sibling {
+		t.Errorf("credits candidates = %v (%v), want only the healthy credits lane on %s", candidates, errCandidates, sibling)
+	}
+	auth, _ := manager.GetByID(exhausted)
+	live := manager.withAntigravityModelState(ctx, auth)
+	if CheckAntigravityDirectCreditsModel(live, auth, model, time.Now()) == nil ||
+		CheckAntigravityTargetModel(live, auth, model, time.Now(), true) == nil {
+		t.Error("live paid admission accepted an active hard-quota hold")
+	}
+	if !antigravityCreditsAllowsModelState(auth, state, hardDeadline) {
+		t.Error("expired hard-quota hold still blocks paid admission")
+	}
+
+	restored := NewManager(nil, &FillFirstSelector{}, nil)
+	restored.SetCooldownStateStore(store)
+	if _, err := restored.Register(ctx, agQuotaAuth(exhausted, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.RestoreCooldownStates(ctx); err != nil {
+		t.Fatal(err)
+	}
+	auth, _ = restored.GetByID(exhausted)
+	if antigravityCreditsAllowsModelState(auth, auth.ModelStates[model], time.Now()) {
+		t.Error("restoring the cooldown lost the hard-quota hold")
+	}
+}

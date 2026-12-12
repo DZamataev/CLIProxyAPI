@@ -417,6 +417,8 @@ type ModelState struct {
 	nonAuthNonQuotaCooldownUntil    time.Time `json:"-"`
 	nonAuthNonCapacityCooldownUntil time.Time `json:"-"`
 	forceCooldownSeeded             bool      `json:"-"`
+	// antigravityHardQuotaUntil preserves the paid veto when a later error replaces LastError.
+	antigravityHardQuotaUntil time.Time
 	// credentialQuotaShadow holds this model's independent (own-failure)
 	// cooldown layer while the outer fields present the auth-level
 	// credential quota propagated over it, so quota restoration can drop

@@ -18,16 +18,17 @@ import (
 
 // CooldownStateRecord is a persisted runtime cooldown snapshot for one auth/model pair.
 type CooldownStateRecord struct {
-	Provider       string     `json:"provider,omitempty"`
-	AuthID         string     `json:"auth_id"`
-	AuthFile       string     `json:"-"`
-	Model          string     `json:"model,omitempty"`
-	Status         string     `json:"status,omitempty"`
-	NextRetryAfter time.Time  `json:"next_retry_after"`
-	Reason         string     `json:"reason,omitempty"`
-	Quota          QuotaState `json:"quota,omitempty"`
-	LastError      *Error     `json:"last_error,omitempty"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	AntigravityHardQuotaUntil time.Time  `json:"antigravity_hard_quota_until,omitzero"`
+	Provider                  string     `json:"provider,omitempty"`
+	AuthID                    string     `json:"auth_id"`
+	AuthFile                  string     `json:"-"`
+	Model                     string     `json:"model,omitempty"`
+	Status                    string     `json:"status,omitempty"`
+	NextRetryAfter            time.Time  `json:"next_retry_after"`
+	Reason                    string     `json:"reason,omitempty"`
+	Quota                     QuotaState `json:"quota,omitempty"`
+	LastError                 *Error     `json:"last_error,omitempty"`
+	UpdatedAt                 time.Time  `json:"updated_at"`
 	// IndependentState preserves a model's own cooldown beneath an
 	// auth-level credential-quota layer so a restart cannot lose the
 	// distinction and quota restoration keeps reinstate-exactly semantics.
