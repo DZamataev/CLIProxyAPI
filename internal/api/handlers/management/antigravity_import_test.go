@@ -23,6 +23,8 @@ const (
 	importTestKey   = "import-key-for-tests"
 	importTestToken = "1//0fake-refresh-token-for-import-tests"
 	importTestEmail = "someone@example.test"
+	// Google account ids are numeric strings.
+	importTestSubject = "108765432109876543210"
 )
 
 type fakeImportService struct {
@@ -36,6 +38,7 @@ type fakeImportService struct {
 	onboardTier  string
 	gotRefresh   string
 	scope        string
+	subject      string
 }
 
 func (f *fakeImportService) RefreshAccessToken(_ context.Context, refreshToken string) (*antigravity.TokenResponse, error) {
@@ -46,8 +49,12 @@ func (f *fakeImportService) RefreshAccessToken(_ context.Context, refreshToken s
 	return &antigravity.TokenResponse{AccessToken: "ya29.access", ExpiresIn: 3599, TokenType: "Bearer", Scope: f.scope}, nil
 }
 
-func (f *fakeImportService) FetchUserInfo(context.Context, string) (string, error) {
-	return f.email, nil
+func (f *fakeImportService) FetchLoginIdentity(context.Context, string) (string, string, error) {
+	subject := f.subject
+	if subject == "" {
+		subject = importTestSubject
+	}
+	return f.email, subject, nil
 }
 
 func (f *fakeImportService) LoadCodeAssist(context.Context, string) (map[string]any, error) {
@@ -409,5 +416,110 @@ func TestAntigravityImportMaskEmail(t *testing.T) {
 	}
 	if got := antigravityImportMaskEmail("ab"); got != "ab…" {
 		t.Fatalf("mask = %q", got)
+	}
+}
+
+// importExisting writes and registers an existing pool credential.
+func (e *importTestEnv) importExisting(fileName string, meta map[string]any) string {
+	e.t.Helper()
+	fullPath := filepath.Join(e.authDir, fileName)
+	raw, _ := json.Marshal(meta)
+	if err := os.WriteFile(fullPath, raw, 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+	if _, err := e.manager.Register(context.Background(), &coreauth.Auth{
+		ID: fileName, FileName: fileName, Provider: "antigravity", Metadata: meta,
+		Attributes: map[string]string{coreauth.AttributePath: fullPath},
+	}); err != nil {
+		e.t.Fatal(err)
+	}
+	return fullPath
+}
+
+func readImportFile(t *testing.T, path string) map[string]any {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var data map[string]any
+	if errJSON := json.Unmarshal(raw, &data); errJSON != nil {
+		t.Fatal(errJSON)
+	}
+	return data
+}
+
+// Review T1-R1-1: the import uses the verified Google identity and binds the credential
+// like upstream's login; a legacy unbound email-named file is replaced and becomes bound.
+func TestAntigravityImportBindsVerifiedAccount(t *testing.T) {
+	binding := antigravity.LoginAccountBinding(importTestSubject)
+	env := newImportTestEnv(t, importTestKey)
+	if rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	if got, _ := env.savedFile()[antigravity.LoginAccountBindingKey].(string); got != binding {
+		t.Fatalf("binding = %q, want %q", got, binding)
+	}
+
+	legacy := newImportTestEnv(t, importTestKey)
+	path := legacy.importExisting("antigravity-legacy-name.json", map[string]any{"type": "antigravity", "email": importTestEmail, "refresh_token": "1//old", "project_id": "proj-old"})
+	if rec, resp := legacy.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken, "replace": true}); rec.Code != http.StatusOK || resp.Status != "replaced" {
+		t.Fatalf("legacy replace: status %d %+v", rec.Code, resp)
+	}
+	data := readImportFile(t, path)
+	if data["refresh_token"] != importTestToken || data[antigravity.LoginAccountBindingKey] != binding {
+		t.Fatalf("legacy file after replace = %v, want the new token and the binding", data)
+	}
+}
+
+// A credential bound to the same Google account is replaced; one bound to another
+// account under the same email is refused and left untouched, even with replace.
+func TestAntigravityImportReplaceChecksBinding(t *testing.T) {
+	binding := antigravity.LoginAccountBinding(importTestSubject)
+	same := newImportTestEnv(t, importTestKey)
+	path := same.importExisting("antigravity-"+binding+".json", map[string]any{"type": "antigravity", "email": importTestEmail, "refresh_token": "1//old", antigravity.LoginAccountBindingKey: binding})
+	if rec, resp := same.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken, "replace": true}); rec.Code != http.StatusOK || resp.Status != "replaced" {
+		t.Fatalf("same account: status %d %+v", rec.Code, resp)
+	}
+	if readImportFile(t, path)["refresh_token"] != importTestToken {
+		t.Fatal("same account: token not replaced")
+	}
+
+	other := newImportTestEnv(t, importTestKey)
+	otherBinding := antigravity.LoginAccountBinding("100000000000000000001")
+	path = other.importExisting("antigravity-"+otherBinding+".json", map[string]any{"type": "antigravity", "email": importTestEmail, "refresh_token": "1//old", antigravity.LoginAccountBindingKey: otherBinding})
+	rec, resp := other.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken, "replace": true})
+	if rec.Code != http.StatusConflict || resp.Status != "other_account" {
+		t.Fatalf("other account: status %d %+v", rec.Code, resp)
+	}
+	if data := readImportFile(t, path); data["refresh_token"] != "1//old" || data[antigravity.LoginAccountBindingKey] != otherBinding {
+		t.Fatalf("other account's file changed: %v", data)
+	}
+	if other.savedFile() != nil {
+		t.Fatal("other account: a second file was written")
+	}
+}
+
+// Review T1-R1-2: replacing a Pro credential with a grant without a paid tier (allowed
+// with allow_no_pro) clears paid_tier, and a grant that reports no scope leaves no scope
+// or aicode_scope_granted of the old grant behind.
+func TestAntigravityImportReplaceClearsOldTierAndScope(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	path := env.importExisting("antigravity-legacy-pro.json", map[string]any{
+		"type": "antigravity", "email": importTestEmail, "refresh_token": "1//old", "project_id": "proj-old",
+		"paid_tier": "g1-pro-tier", "scope": antigravity.AICodeScope, "aicode_scope_granted": true,
+	})
+	env.svc.loadResp = map[string]any{"currentTier": map[string]any{"id": "free-tier"}, "cloudaicompanionProject": "proj-old"}
+	if rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken, "replace": true, "allow_no_pro": true}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	data := readImportFile(t, path)
+	for _, key := range []string{"paid_tier", "scope", "aicode_scope_granted"} {
+		if value, present := data[key]; present {
+			t.Fatalf("%s = %v survived the replace", key, value)
+		}
+	}
+	if data["current_tier"] != "free-tier" {
+		t.Fatalf("current_tier = %v, want free-tier", data["current_tier"])
 	}
 }

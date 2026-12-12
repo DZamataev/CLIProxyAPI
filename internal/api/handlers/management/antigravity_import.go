@@ -19,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 	"golang.org/x/crypto/bcrypt"
@@ -33,7 +34,7 @@ var antigravityImportPage []byte
 
 type antigravityImportService interface {
 	RefreshAccessToken(ctx context.Context, refreshToken string) (*antigravity.TokenResponse, error)
-	FetchUserInfo(ctx context.Context, accessToken string) (string, error)
+	FetchLoginIdentity(ctx context.Context, accessToken string) (email, subject string, err error)
 	LoadCodeAssist(ctx context.Context, accessToken string) (map[string]any, error)
 	OnboardUser(ctx context.Context, accessToken, tierID string) (string, error)
 }
@@ -238,6 +239,22 @@ func antigravityImportStatusCode(err error) int {
 	return 0
 }
 
+// findAntigravityImportTarget returns the pool credential an import would replace: the
+// one bound to the same Google account, else (a legacy, possibly unbound file) the one for
+// the email.
+func (h *Handler) findAntigravityImportTarget(email, binding string) *coreauth.Auth {
+	if h == nil || h.authManager == nil {
+		return nil
+	}
+	for _, auth := range h.authManager.List() {
+		if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "antigravity") &&
+			metadataStringValue(auth.Metadata, antigravity.LoginAccountBindingKey) == binding {
+			return auth
+		}
+	}
+	return h.findAntigravityAuthByEmail(email)
+}
+
 // findAntigravityAuthByEmail returns the pool's Antigravity credential for the email.
 func (h *Handler) findAntigravityAuthByEmail(email string) *coreauth.Auth {
 	if h == nil || h.authManager == nil {
@@ -314,24 +331,37 @@ func (h *Handler) PostAntigravityImport(c *gin.Context) {
 	}
 	accessToken := strings.TrimSpace(token.AccessToken)
 
-	email, errInfo := svc.FetchUserInfo(ctx, accessToken)
+	// The verified Google identity, as the OAuth login reads it: the subject binds the
+	// credential to that account (upstream's ownership model).
+	email, subject, errInfo := svc.FetchLoginIdentity(ctx, accessToken)
 	email = strings.TrimSpace(email)
-	if errInfo != nil || email == "" {
+	binding := antigravity.LoginAccountBinding(subject)
+	if errInfo != nil || email == "" || binding == "" {
 		log.Warnf("antigravity account import: userinfo failed (status %d)", antigravityImportStatusCode(errInfo))
 		antigravityImportReply(c, http.StatusBadGateway, antigravityImportResponse{Status: "userinfo_failed",
-			Message: "Не удалось узнать email аккаунта у Google. У токена должен быть доступ userinfo.email (токен Antigravity)."})
+			Message: "Не удалось узнать подтверждённый аккаунт Google у этого токена. У токена должен быть доступ userinfo (токен Antigravity)."})
 		return
 	}
 	resp := antigravityImportResponse{Email: email}
 
-	existing := h.findAntigravityAuthByEmail(email)
+	existing := h.findAntigravityImportTarget(email, binding)
 	resp.Exists = existing != nil
-	if existing != nil && !req.Replace {
-		resp.Status = "exists"
+	if existing != nil {
 		resp.AuthID = existing.ID
-		resp.Message = "Этот аккаунт уже есть в пуле. Чтобы заменить его токен, отметьте «Заменить токен»."
-		antigravityImportReply(c, http.StatusConflict, resp)
-		return
+		if existingBinding := metadataStringValue(existing.Metadata, antigravity.LoginAccountBindingKey); existingBinding != "" && existingBinding != binding {
+			log.Warnf("antigravity account import: %s is bound to another Google account, not replaced", antigravityImportMaskEmail(email))
+			resp.Status = "other_account"
+			resp.Message = "В пуле уже есть аккаунт с этим email, но он привязан к другому аккаунту Google. Токен не заменён."
+			antigravityImportReply(c, http.StatusConflict, resp)
+			return
+		}
+		if !req.Replace {
+			resp.Status = "exists"
+			resp.Message = "Этот аккаунт уже есть в пуле. Чтобы заменить его токен, отметьте «Заменить токен»."
+			antigravityImportReply(c, http.StatusConflict, resp)
+			return
+		}
+		resp.AuthID = ""
 	}
 
 	loadResp, errLoad := svc.LoadCodeAssist(ctx, accessToken)
@@ -386,34 +416,32 @@ func (h *Handler) PostAntigravityImport(c *gin.Context) {
 	if rotated := strings.TrimSpace(token.RefreshToken); rotated != "" {
 		savedRefresh = rotated
 	}
-	now := time.Now()
-	metadata := map[string]any{
-		"type":          "antigravity",
-		"access_token":  accessToken,
-		"refresh_token": savedRefresh,
-		"expires_in":    token.ExpiresIn,
-		"timestamp":     now.UnixMilli(),
-		"expired":       now.Add(time.Duration(token.ExpiresIn) * time.Second).Format(time.RFC3339),
-		"email":         email,
+	// The record upstream's OAuth login builds (scope and aicode_scope_granted only when
+	// Google reports the scope, paid_tier only for a paid tier), bound to the account.
+	record := sdkAuth.BuildAntigravityAuthWithTier(&sdkAuth.AntigravityTokenResponse{
+		AccessToken:  accessToken,
+		RefreshToken: savedRefresh,
+		ExpiresIn:    token.ExpiresIn,
+		TokenType:    token.TokenType,
+		Scope:        token.Scope,
+	}, email, resp.ProjectID, resp.PaidTier)
+	if record == nil {
+		resp.Status = "save_failed"
+		resp.Message = "Не удалось сохранить аккаунт. Подробности — в журнале cpapi."
+		antigravityImportReply(c, http.StatusInternalServerError, resp)
+		return
 	}
-	if resp.ProjectID != "" {
-		metadata["project_id"] = resp.ProjectID
+	record.Metadata[antigravity.LoginAccountBindingKey] = binding
+	// An empty value clears the paid tier of a replaced credential (the save drops it), as
+	// the v8 login does; current_tier is written as loadCodeAssist reported it.
+	if _, paid := record.Metadata["paid_tier"]; !paid {
+		record.Metadata["paid_tier"] = ""
 	}
-	// The fields upstream's OAuth login persists (sdk/auth BuildAntigravityAuthWithTier,
-	// BuildAntigravityLoginAuth): the refresh grant reports the granted scopes too.
-	if scope := strings.TrimSpace(token.Scope); scope != "" {
-		metadata["scope"] = scope
-		metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(scope)
-	}
-	if resp.PaidTier != "" && !strings.EqualFold(resp.PaidTier, "free-tier") {
-		metadata["paid_tier"] = resp.PaidTier
-	}
-	if resp.CurrentTier != "" {
-		metadata["current_tier"] = resp.CurrentTier
-	}
-	fileName := antigravity.CredentialFileName(email)
-	record := &coreauth.Auth{ID: fileName, Provider: "antigravity", FileName: fileName, Label: email, Metadata: metadata}
+	record.Metadata["current_tier"] = resp.CurrentTier
+	saveCtx := ctx
 	if existing != nil {
+		// A replace targets that credential: the save checks that it is bound to this Google
+		// account, or is a legacy unbound file for the same email (which it then binds).
 		record.ID = existing.ID
 		if strings.TrimSpace(existing.FileName) != "" {
 			record.FileName = existing.FileName
@@ -423,9 +451,10 @@ func (h *Handler) PostAntigravityImport(c *gin.Context) {
 				record.Attributes = map[string]string{coreauth.AttributePath: path}
 			}
 		}
+		saveCtx = withTargetedOAuthSave(ctx)
 	}
 
-	if _, errSave := h.saveTokenRecord(ctx, record); errSave != nil {
+	if _, errSave := h.saveTokenRecord(saveCtx, record); errSave != nil {
 		log.Errorf("antigravity account import: save %s failed: %v", antigravityImportMaskEmail(email), errSave)
 		resp.Status = "save_failed"
 		resp.Message = "Не удалось сохранить аккаунт. Подробности — в журнале cpapi."
