@@ -331,8 +331,9 @@ func antigravityReplayWindow(configured time.Duration, retryAfter *time.Duration
 }
 
 type antigravityReplayEntry struct {
-	expiresAt time.Time
-	logged    bool
+	recordedAt time.Time
+	expiresAt  time.Time
+	logged     bool
 }
 
 // AntigravityReplayGuard holds recently refused request keys. Bounded, evicted on
@@ -359,9 +360,9 @@ func (g *AntigravityReplayGuard) evictExpiredLocked(now time.Time) {
 	}
 }
 
-// Check reports the remaining window of key. firstHit is true only for the first
-// hit of an entry, so callers log once per key per window.
-func (g *AntigravityReplayGuard) Check(key string) (remaining time.Duration, firstHit bool, hit bool) {
+// Check reports the remaining window of key, capped by the current window when
+// supplied. firstHit is true only for the first hit of an entry.
+func (g *AntigravityReplayGuard) Check(key string, currentWindow ...time.Duration) (remaining time.Duration, firstHit bool, hit bool) {
 	if g == nil || key == "" {
 		return 0, false, false
 	}
@@ -372,6 +373,16 @@ func (g *AntigravityReplayGuard) Check(key string) (remaining time.Duration, fir
 	entry, ok := g.entries[key]
 	if !ok {
 		return 0, false, false
+	}
+	if len(currentWindow) != 0 {
+		deadline := entry.recordedAt.Add(currentWindow[0])
+		if deadline.Before(entry.expiresAt) {
+			entry.expiresAt = deadline
+		}
+		if !now.Before(entry.expiresAt) {
+			delete(g.entries, key)
+			return 0, false, false
+		}
 	}
 	firstHit = !entry.logged
 	entry.logged = true
@@ -400,7 +411,7 @@ func (g *AntigravityReplayGuard) Record(key string, configured time.Duration, ev
 		}
 		delete(g.entries, oldestKey)
 	}
-	entry := &antigravityReplayEntry{expiresAt: now.Add(window)}
+	entry := &antigravityReplayEntry{recordedAt: now, expiresAt: now.Add(window)}
 	if exists {
 		// A concurrent refusal of the same request must not re-arm the hit log line.
 		entry.logged = previous.logged

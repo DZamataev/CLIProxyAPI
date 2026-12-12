@@ -446,3 +446,21 @@ func TestAntigravityReplayGuard_ScopesBlockToResolvedModel(t *testing.T) {
 		t.Fatalf("the healthy resolved model received %+v", repeat)
 	}
 }
+
+func TestAntigravityReplayGuard_HonorsReducedWindowOnReload(t *testing.T) {
+	f := newReplayGuardFixture(t, &replayGuardAntigravityExecutor{fail429: 2}, replayGuardConfig("60s"), 0)
+	ctx := replayGuardRequestContext("client-1", "/v1/chat/completions")
+	const body = `{"messages":[{"role":"user","content":"hi"}]}`
+	if first := f.unary(ctx, f.model, body); first == nil || first.StatusCode != 429 || isReplayGuardHit(first) {
+		t.Fatalf("setup failed to record upstream 429: %+v", first)
+	}
+	f.handler.AuthManager.SetConfig(replayGuardConfig("10s"))
+	f.clock.now = f.clock.now.Add(8 * time.Second)
+	if early := f.unary(ctx, f.model, body); !isReplayGuardHit(early) || coreauth.SafeResponseHeaders(early.Error).Get("Retry-After") != "2" {
+		t.Errorf("repeat before the new deadline = %+v, want a replay hit with Retry-After 2", early)
+	}
+	f.clock.now = f.clock.now.Add(4 * time.Second)
+	if second := f.unary(ctx, f.model, body); isReplayGuardHit(second) {
+		t.Fatalf("old replay block survived the new maximum: %v", second.Error)
+	}
+}
