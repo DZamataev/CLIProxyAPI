@@ -1,12 +1,15 @@
 package auth
 
 import (
+	"context"
 	"math"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
+	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -238,4 +241,25 @@ func (m *Manager) antigravityStrikeHoldActiveForModel(auth *Auth, model string, 
 		}
 	}
 	return false
+}
+
+// antigravityCreditsCandidateModel returns the model antigravityCreditsAllowsCandidateModel
+// judges for a paid candidate (the observed or resolved late variant), or "" when that
+// admission defers to the live check at dispatch (an interceptor may still change the
+// variant, or there is no payload to resolve it). The strike hold veto follows it, so a
+// tripped source model never blocks paid credits on a different, eligible variant.
+func antigravityCreditsCandidateModel(ctx context.Context, auth *Auth, routeModel, targetModel string, opts cliproxyexecutor.Options, cfg *internalconfig.Config) string {
+	if observed := antigravityAttemptedModelForAuth(ctx, auth.ID); observed != "" {
+		return observed
+	}
+	if opts.RequestAfterAuthInterceptor != nil && antigravityModelHasThinkingGroup(ctx, auth, targetModel) {
+		return ""
+	}
+	if requested := antigravityRequestedTargetModel(ctx, auth, routeModel, targetModel, opts, cfg); requested != "" {
+		return requested
+	}
+	if len(opts.OriginalRequest) == 0 && antigravityModelHasThinkingGroup(ctx, auth, targetModel) {
+		return ""
+	}
+	return targetModel
 }

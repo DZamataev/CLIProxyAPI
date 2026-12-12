@@ -1979,8 +1979,11 @@ func (m *Manager) findAllAntigravityCreditsCandidateAuths(ctx context.Context, r
 		if !antigravityCreditsAllowsCandidateModel(ctx, candidate.auth, routeModel, candidate.targetModel, opts, cfg, now) {
 			continue
 		}
-		// homelab: a pair inside its strike-breaker quota hold gets no paid credits (D3).
-		if m.antigravityStrikeHoldActiveForModel(candidate.auth, candidate.targetModel, now) {
+		// homelab: a pair inside its strike-breaker quota hold gets no paid credits (D3),
+		// judged on the variant the admission above judged; a deferred one is left to the
+		// live check at dispatch.
+		if held := antigravityCreditsCandidateModel(ctx, candidate.auth, routeModel, candidate.targetModel, opts, cfg); held != "" &&
+			m.antigravityStrikeHoldActiveForModel(candidate.auth, held, now) {
 			continue
 		}
 		if attempts != nil && attempts.hasSignedRequestMaterial() && !attempts.hasCreditsEligible(candidate.auth.ID) {

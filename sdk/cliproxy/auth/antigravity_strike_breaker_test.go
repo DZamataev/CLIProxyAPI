@@ -3,13 +3,16 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
@@ -494,5 +497,91 @@ func TestAntigravityStrikeBreakerPaidVetoEndsWithTheHold(t *testing.T) {
 	manager.mu.RUnlock()
 	if !vetoed {
 		t.Fatal("the revalidator veto ended with the hold instead of the 2 h window")
+	}
+}
+
+// agStrikeTrip writes a tripped strike state whose quota hold runs for (id, key).
+func agStrikeTrip(manager *Manager, id, key string) {
+	manager.mu.RLock()
+	auth := manager.auths[id]
+	manager.antigravityQuotaMu.Lock()
+	record := manager.antigravityQuotaRecordLocked(auth)
+	if record.strikes == nil {
+		record.strikes = make(map[string]*antigravityStrikeState)
+	}
+	now := time.Now()
+	record.strikes[key] = &antigravityStrikeState{credentialVersion: auth.CredentialVersion, lastStrikeAt: now,
+		breakerUntil: now.Add(antigravityStrikeWindow), holdUntil: now.Add(antigravityStrikeHold)}
+	manager.antigravityQuotaMu.Unlock()
+	manager.mu.RUnlock()
+}
+
+// Review T2-R2-1: issue-8182 variant resolution. A tripped source model ("high") does not
+// veto paid credits on the eligible variant the request actually runs ("low"); a tripped
+// resolved variant does; with an interceptor the decision is left to the live check.
+func TestAntigravityStrikeBreakerPaidVetoFollowsResolvedVariant(t *testing.T) {
+	const group = "claude-strike-v8182"
+	const high, low = group + "-high", group + "-low"
+	future := time.Now().Add(15 * time.Minute)
+	rateLimited := func() *ModelState {
+		return &ModelState{Status: StatusError, Unavailable: true, NextRetryAfter: future,
+			Quota: QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: future},
+			LastError: &Error{HTTPStatus: http.StatusTooManyRequests, Metadata: map[string]string{antigravityCreditsRetryHintKey: strconv.FormatInt(int64(time.Hour), 10)},
+				Message: `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`}}
+	}
+	lowEffort := []byte(`{"thinking":{"type":"adaptive"},"output_config":{"effort":"low"},"messages":[{"role":"user","content":"hi"}]}`)
+	cases := []struct {
+		name        string
+		trip        string
+		observed    string
+		opts        cliproxyexecutor.Options
+		want        int
+		interceptor bool
+	}{
+		{name: "tripped_source_observed_low", trip: high, observed: low, opts: cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, want: 1},
+		{name: "tripped_source_inferred_low", trip: high, opts: cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: lowEffort}, want: 1},
+		{name: "tripped_variant_observed_low", trip: low, observed: low, opts: cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, want: 0},
+		{name: "tripped_variant_interceptor_deferred", trip: low, opts: cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, OriginalRequest: lowEffort,
+			RequestAfterAuthInterceptor: func(context.Context, cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
+				return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
+			}}, want: 1, interceptor: true},
+	}
+	reg := registry.GetGlobalRegistry()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "ag-strike-v8182-" + tc.name
+			reg.RegisterClient(id, "antigravity", []*registry.ModelInfo{{ID: high}, {ID: low}})
+			t.Cleanup(func() {
+				reg.UnregisterClient(id)
+				SetAntigravityCreditsHint(id, AntigravityCreditsHint{})
+			})
+			m := NewManager(nil, nil, nil)
+			m.SetConfig(&internalconfig.Config{QuotaExceeded: internalconfig.QuotaExceeded{AntigravityCredits: true}})
+			m.RegisterExecutor(schedulerTestExecutor{provider: "antigravity"})
+			registered, errReg := m.Register(context.Background(), &Auth{ID: id, Provider: "antigravity", Status: StatusActive,
+				Metadata:    map[string]any{"project_id": "p1"},
+				ModelStates: map[string]*ModelState{high: rateLimited(), low: rateLimited()}})
+			if errReg != nil {
+				t.Fatal(errReg)
+			}
+			if !m.StoreAntigravityModelCatalog(context.Background(), registered, map[string]string{high: "HIGH", low: "LOW"}, map[string]map[string]int{group: {"low": 50000, "high": 60000}}, nil) {
+				t.Fatal("failed to publish catalog")
+			}
+			agStrikeTrip(m, id, tc.trip)
+			ctx := withAntigravityAttemptedModels(context.Background())
+			if tc.observed != "" {
+				recordAntigravityAttemptedModel(ctx, id, tc.observed)
+			}
+			candidates, errCandidates := m.findAllAntigravityCreditsCandidateAuths(ctx, high, tc.opts)
+			if errCandidates != nil || len(candidates) != tc.want {
+				t.Fatalf("credits candidates = %d (%v), want %d", len(candidates), errCandidates, tc.want)
+			}
+			if tc.interceptor {
+				auth, _ := m.GetByID(id)
+				if CheckAntigravityTargetModel(m.withAntigravityModelState(context.Background(), auth), auth, low, time.Now(), true) == nil {
+					t.Fatal("deferred to dispatch, but the live check admitted the tripped variant")
+				}
+			}
+		})
 	}
 }
