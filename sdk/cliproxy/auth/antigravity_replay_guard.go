@@ -342,6 +342,13 @@ func NewAntigravityReplayGuardError(remaining time.Duration) error {
 	return &antigravityReplayGuardError{remaining: remaining}
 }
 
+// IsAntigravityReplayGuardError reports a local replay-guard 429, for writers that
+// rebuild the error envelope and must keep its code.
+func IsAntigravityReplayGuardError(err error) bool {
+	var guardErr *antigravityReplayGuardError
+	return errors.As(err, &guardErr) && guardErr != nil
+}
+
 func (e *antigravityReplayGuardError) seconds() int64 {
 	seconds := int64(math.Ceil(e.remaining.Seconds()))
 	if seconds < 1 {

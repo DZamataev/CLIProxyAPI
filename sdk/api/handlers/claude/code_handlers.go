@@ -612,6 +612,9 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 	if clienterror.IsClaudeThreadNotFound(status, errors.New(errText)) {
 		response.Error.Details = &claudeErrorDetails{ErrorCode: "thread_not_found"}
 	}
+	if msg != nil && coreauth.IsAntigravityReplayGuardError(msg.Error) {
+		response.Error.Details = &claudeErrorDetails{ErrorCode: coreauth.AntigravityReplayGuardErrorCode}
+	}
 	return response
 }
 
