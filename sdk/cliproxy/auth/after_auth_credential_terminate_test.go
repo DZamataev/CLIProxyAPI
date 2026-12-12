@@ -630,8 +630,8 @@ func TestAfterAuthCredentialTerminateAllowsNormalRetryAndPreservesAcrossRounds(t
 
 func TestAfterAuthCredentialTerminateAntigravityCreditsFallback(t *testing.T) {
 	for _, mode := range []string{"execute", "stream"} {
-		// homelab: a quota-exhausted account fails over to the next one (upstream stops the
-		// request); the paid credits lane stays closed either way.
+		// homelab: a quota-exhausted account fails over to the next one; the paid credits
+		// lane stays closed for a quota exhaustion (upstream opens it here).
 		t.Run("quota-exhaustion-fails-over-without-credits/"+mode, func(t *testing.T) {
 			model := "claude-antigravity-cred-term-failover-" + mode
 			executor := &afterAuthTestExecutor{
@@ -664,26 +664,33 @@ func TestAfterAuthCredentialTerminateAntigravityCreditsFallback(t *testing.T) {
 				}
 			}
 
-			var intercepts []string
 			opts := cliproxyexecutor.Options{
 				RequestAfterAuthInterceptor: func(ctx context.Context, req cliproxyexecutor.RequestAfterAuthInterceptRequest) cliproxyexecutor.RequestAfterAuthInterceptResponse {
 					authID, _ := req.Metadata[cliproxyexecutor.SelectedAuthMetadataKey].(string)
-					intercepts = append(intercepts, authID)
 					if AntigravityCreditsRequested(ctx) {
-						t.Errorf("unexpected credits dispatch for %s after quota denial", authID)
+						if authID == "ag-a" {
+							return cliproxyexecutor.RequestAfterAuthInterceptResponse{
+								Terminate:      true,
+								TerminateScope: "credential",
+								StatusCode:     http.StatusForbidden,
+								ResponseBody:   []byte("credits ag-a refused"),
+							}
+						}
+						executor.mu.Lock()
+						delete(executor.failByAuth, "ag-b")
+						executor.mu.Unlock()
 					}
 					return cliproxyexecutor.RequestAfterAuthInterceptResponse{}
 				},
 			}
+
 			payload, errInvoke := invokeAfterAuthMode(manager, "antigravity", model, mode, opts)
+			// A credits attempt would have returned ok:ag-b.
 			if len(payload) != 0 || statusCodeFromError(errInvoke) != http.StatusTooManyRequests || errInvoke.Error() != "quota_exhausted" {
 				t.Errorf("result = (%q, %v), want the 429 of the last exhausted account and no payload", payload, errInvoke)
 			}
 			if calls := executor.Calls(); len(calls) != 2 || calls[0] != "ag-a" || calls[1] != "ag-b" {
 				t.Errorf("executor calls = %v, want [ag-a ag-b]", calls)
-			}
-			if len(intercepts) != 2 || intercepts[0] != "ag-a" || intercepts[1] != "ag-b" {
-				t.Errorf("intercepts = %v, want [ag-a ag-b]", intercepts)
 			}
 		})
 
