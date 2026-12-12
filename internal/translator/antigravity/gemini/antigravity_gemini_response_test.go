@@ -548,3 +548,43 @@ func TestGeminiStreamJSONArrayKeepsItemsWithMetadata(t *testing.T) {
 		})
 	}
 }
+
+// Fork review T1-R1-5: a literal empty array emits nothing, the snake_case cpa usage
+// snapshot is non-terminal like cpaUsageMetadata, and terminal usage (either spelling)
+// keeps its frame, in both SSE and array modes.
+func TestGeminiEmptyThoughtFilterUsageSpellingsAndEmptyArray(t *testing.T) {
+	const thought = `"candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":""}]}}]`
+	sse := context.WithValue(context.Background(), "alt", "")
+	arr := context.WithValue(context.Background(), "alt", "json")
+
+	if got := ConvertAntigravityResponseToGemini(arr, "", nil, nil, []byte(`[]`), nil); len(got) != 0 {
+		t.Fatalf("literal [] frame emitted %q", got[0])
+	}
+
+	for _, usageKey := range []string{"cpaUsageMetadata", "cpa_usage_metadata"} {
+		response := `{` + thought + `,"` + usageKey + `":{"promptTokenCount":3}}`
+		var param any
+		if got := ConvertAntigravityResponseToGemini(sse, "", nil, nil, []byte(`data: {"response":`+response+`}`), &param); len(got) != 0 {
+			t.Fatalf("SSE thought-only frame with %s emitted %s", usageKey, got[0])
+		}
+		if got := ConvertAntigravityResponseToGemini(arr, "", nil, nil, []byte(`[{"response":`+response+`}]`), nil); len(got) != 0 {
+			t.Fatalf("array thought-only frame with %s emitted %s", usageKey, got[0])
+		}
+	}
+
+	for _, usageKey := range []string{"usageMetadata", "usage_metadata"} {
+		response := `{` + thought + `,"` + usageKey + `":{"totalTokenCount":9}}`
+		var param any
+		got := ConvertAntigravityResponseToGemini(sse, "", nil, nil, []byte(`data: {"response":`+response+`}`), &param)
+		if len(got) != 1 || ojson.GetBytesNoCopy(got[0], usageKey+".totalTokenCount").Int() != 9 {
+			t.Fatalf("SSE frame with terminal %s lost: %q", usageKey, got)
+		}
+		if parts := ojson.GetBytesNoCopy(got[0], "candidates.0.content.parts").Raw; parts != `[]` {
+			t.Fatalf("SSE empty thought part kept: %s", parts)
+		}
+		got = ConvertAntigravityResponseToGemini(arr, "", nil, nil, []byte(`[{"response":`+response+`}]`), nil)
+		if len(got) != 1 || ojson.GetBytesNoCopy(got[0], "0."+usageKey+".totalTokenCount").Int() != 9 {
+			t.Fatalf("array frame with terminal %s lost: %q", usageKey, got)
+		}
+	}
+}

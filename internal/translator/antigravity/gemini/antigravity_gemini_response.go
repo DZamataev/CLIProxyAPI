@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -141,41 +142,38 @@ func ConvertAntigravityResponseToGemini(ctx context.Context, _ string, originalR
 			if response := util.GetGJSONBytesNoCopy(rawJSON, "response"); response.Exists() {
 				chunk = geminiResponseBytes(rawJSON, response)
 				doc := ojson.NewDoc(chunk)
-				if restoreGeminiResponseFields(doc, "", nameMap) {
-					chunk = doc.Bytes()
-				}
+				changed := restoreGeminiResponseFields(doc, "", nameMap)
 				// Fork: drop parts that are only an empty thought (agy shows them as an empty
-				// summary). Non-terminal usage arrives as cpaUsageMetadata; a real usageMetadata
-				// is the terminal count and must not be dropped with the parts.
-				hasUsage := response.Get("usageMetadata").Exists()
-				var onlyEmptyThoughts bool
-				chunk, onlyEmptyThoughts = stripEmptyThoughtParts(chunk)
-				if onlyEmptyThoughts && !hasUsage {
+				// summary), and the whole frame when nothing else is left in it.
+				removed, drop := stripEmptyThoughtParts(doc, "", response)
+				if drop {
 					return [][]byte{}
+				}
+				if changed || removed {
+					chunk = doc.Bytes()
 				}
 			}
 		} else {
 			doc := ojson.NewDocString("[]")
 			items := util.ParseGJSONBytesNoCopy(rawJSON)
 			if items.IsArray() {
-				index, dropped := 0, 0
+				index := 0
 				for _, item := range items.Array() {
 					if response := item.Get("response"); response.Exists() {
-						itemDoc := ojson.NewDocString(response.Raw)
-						restoreGeminiResponseFields(itemDoc, "", nameMap)
+						_ = doc.SetRaw("-1", response.Raw)
+						prefix := strconv.Itoa(index) + "."
+						restoreGeminiResponseFields(doc, prefix, nameMap)
 						// Fork: skip items that are only empty thoughts (see the stream case).
-						kept, onlyEmptyThoughts := stripEmptyThoughtParts(itemDoc.Bytes())
-						if onlyEmptyThoughts && !response.Get("usageMetadata").Exists() {
-							dropped++
+						if _, drop := stripEmptyThoughtParts(doc, prefix, response); drop {
+							_ = doc.Delete(strconv.Itoa(index))
 							continue
 						}
-						_ = doc.SetRawBytes("-1", kept)
 						index++
 					}
 				}
-				// Nothing survived filtering: deliver no chunk rather than an empty array
-				// that clients read as an empty response.
-				if dropped > 0 && index == 0 {
+				// Fork: an array with nothing left (or a literal []) delivers no chunk rather
+				// than an empty array that clients read as an empty response.
+				if index == 0 {
 					return [][]byte{}
 				}
 			}
@@ -232,11 +230,17 @@ func ConvertAntigravityResponseToGeminiNonStream(_ context.Context, _ string, or
 			return true
 		})
 	}
+	// Fork: drop parts that are only an empty thought.
+	envelope := response
+	if !envelope.Exists() {
+		envelope = util.ParseGJSONBytesNoCopy(rawJSON)
+	}
+	if removed, _ := stripEmptyThoughtParts(doc, "", envelope); removed {
+		changed = true
+	}
 	if changed {
 		chunk = doc.Bytes()
 	}
-	// Fork: drop parts that are only an empty thought.
-	chunk, _ = stripEmptyThoughtParts(chunk)
 	return chunk
 }
 
@@ -291,28 +295,27 @@ func restoreUsageMetadata(doc *ojson.Doc, prefix string) bool {
 	return true
 }
 
-// stripEmptyThoughtParts drops parts that carry nothing but `"thought":true` and an
-// empty text. Antigravity flash-lite models emit such parts ahead of every answer even
-// when thoughts are not requested; Gemini API clients such as the Antigravity CLI then
-// read the response as empty (its search_web summary comes back blank). Parts with a
-// thoughtSignature or any other field are kept.
+// stripEmptyThoughtParts drops, in doc at prefix, parts that carry nothing but
+// `"thought":true` and an empty text. Antigravity flash-lite models emit such parts ahead of
+// every answer even when thoughts are not requested; Gemini API clients such as the
+// Antigravity CLI then read the response as empty (its search_web summary comes back
+// blank). Parts with a thoughtSignature or any other field are kept. response is the
+// upstream response object of that frame, read for its envelope and usage keys.
 //
-// The second result reports that the chunk consisted solely of such parts and carries
-// nothing else worth delivering, so a streaming caller can skip it entirely: no candidate
-// keeps a part and every candidate and the response itself carry envelope fields only
-// (see isEnvelopeCandidate and isEnvelopeResponse). Any other field keeps the chunk, so
-// candidate or response metadata such as safetyRatings or promptFeedback is never lost.
-func stripEmptyThoughtParts(chunk []byte) ([]byte, bool) {
-	if !bytes.Contains(chunk, thoughtFieldMarker) {
-		return chunk, false
+// drop reports that the frame consisted solely of such parts and carries nothing else
+// worth delivering, so a streaming caller can skip it entirely: no candidate keeps a part,
+// every candidate and the response itself carry envelope fields only (see
+// isEnvelopeCandidate and isEnvelopeResponse), and there is no terminal usage. Any other
+// field keeps the frame, so metadata such as safetyRatings or promptFeedback is never lost.
+func stripEmptyThoughtParts(doc *ojson.Doc, prefix string, response ojson.Result) (removedAny, drop bool) {
+	if !strings.Contains(response.Raw, `"thought"`) {
+		return false, false
 	}
-	candidates := ojson.GetBytesNoCopy(chunk, "candidates")
+	candidates := doc.Get(prefix + "candidates")
 	if !candidates.IsArray() {
-		return chunk, false
+		return false, false
 	}
-	var chunkDoc *ojson.Doc
-	removedAny := false
-	nothingLeft := isEnvelopeResponse(util.ParseGJSONBytesNoCopy(chunk))
+	nothingLeft := isEnvelopeResponse(response)
 	for candidateIndex, candidate := range candidates.Array() {
 		parts := candidate.Get("content.parts")
 		kept := make([]string, 0, len(parts.Array()))
@@ -326,19 +329,16 @@ func stripEmptyThoughtParts(chunk []byte) ([]byte, bool) {
 		}
 		if removed {
 			removedAny = true
-			if chunkDoc == nil {
-				chunkDoc = ojson.NewDoc(chunk)
-			}
-			_ = chunkDoc.SetRaw(fmt.Sprintf("candidates.%d.content.parts", candidateIndex), "["+strings.Join(kept, ",")+"]")
+			_ = doc.SetRaw(fmt.Sprintf("%scandidates.%d.content.parts", prefix, candidateIndex), "["+strings.Join(kept, ",")+"]")
 		}
 		if len(kept) > 0 || !isEnvelopeCandidate(candidate) {
 			nothingLeft = false
 		}
 	}
-	if chunkDoc == nil {
-		return chunk, false
-	}
-	return chunkDoc.Bytes(), removedAny && nothingLeft
+	// usageMetadata / usage_metadata is the terminal count; the cpa spellings are the
+	// executor's non-terminal snapshots and may go with the frame.
+	terminalUsage := response.Get("usageMetadata").Exists() || response.Get("usage_metadata").Exists()
+	return removedAny, removedAny && nothingLeft && !terminalUsage
 }
 
 // isEnvelopeCandidate reports whether a candidate holds only the envelope around its
@@ -363,7 +363,8 @@ func isEnvelopeCandidate(candidate ojson.Result) bool {
 func isEnvelopeResponse(response ojson.Result) bool {
 	for key := range response.Map() {
 		switch key {
-		case "candidates", "modelVersion", "responseId", "createTime", "usageMetadata", "cpaUsageMetadata":
+		case "candidates", "modelVersion", "responseId", "createTime",
+			"usageMetadata", "usage_metadata", "cpaUsageMetadata", "cpa_usage_metadata":
 		default:
 			return false
 		}
@@ -390,5 +391,3 @@ func isEmptyThoughtPart(part ojson.Result) bool {
 	}
 	return true
 }
-
-var thoughtFieldMarker = []byte(`"thought"`)
