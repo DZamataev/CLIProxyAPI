@@ -44,9 +44,9 @@ const (
 )
 
 type antigravityStrikeState struct {
-	credentialVersion uint64
-	count             int
-	lastStrikeAt      time.Time
+	accountIdentity string
+	count           int
+	lastStrikeAt    time.Time
 	// countedSeq is the execution sequence issued when the last strike was counted: a
 	// result of a dispatch up to it predates that strike and does not count again.
 	countedSeq uint64
@@ -55,6 +55,21 @@ type antigravityStrikeState struct {
 	// holdUntil is the quota deadline the trip set (at least antigravityStrikeHold); the paid
 	// credits admission refuses the pair only until then (D3), not for the whole window.
 	holdUntil time.Time
+}
+
+// The quota record already fences the registration and project. Within that record,
+// identify the Google account using its binding, or the legacy account metadata.
+func antigravityStrikeAccountIdentity(auth *Auth) string {
+	if binding := authMetadataString(auth, antigravity.LoginAccountBindingKey); binding != "" {
+		return "binding:" + binding
+	}
+	if email := authMetadataString(auth, "email"); email != "" {
+		return "email:" + strings.ToLower(email)
+	}
+	if grant := authRefreshToken(auth); grant != "" {
+		return "grant:" + stableAuthIndex(grant)
+	}
+	return ""
 }
 
 // isAntigravityStrikeResult reports whether a result the cooldown writer is applying is a
@@ -132,8 +147,9 @@ func (m *Manager) recordAntigravityStrikeLocked(auth *Auth, key string, seq uint
 		record.strikes = make(map[string]*antigravityStrikeState)
 	}
 	state := record.strikes[key]
-	if state == nil || state.credentialVersion != auth.CredentialVersion || now.Sub(state.lastStrikeAt) >= antigravityStrikeExpiry {
-		state = &antigravityStrikeState{credentialVersion: auth.CredentialVersion}
+	accountIdentity := antigravityStrikeAccountIdentity(auth)
+	if state == nil || state.accountIdentity != accountIdentity || now.Sub(state.lastStrikeAt) >= antigravityStrikeExpiry {
+		state = &antigravityStrikeState{accountIdentity: accountIdentity}
 		record.strikes[key] = state
 	}
 	if seq <= state.countedSeq {
@@ -212,7 +228,7 @@ func (m *Manager) antigravityStrikeBreakerActiveLocked(auth *Auth, key string, n
 		return false
 	}
 	state := record.strikes[key]
-	return state != nil && state.credentialVersion == auth.CredentialVersion && state.breakerUntil.After(now)
+	return state != nil && state.accountIdentity == antigravityStrikeAccountIdentity(auth) && state.breakerUntil.After(now)
 }
 
 // antigravityStrikeHoldActiveForModel reports whether the quota hold a trip set on auth's
@@ -232,8 +248,9 @@ func (m *Manager) antigravityStrikeHoldActiveForModel(auth *Auth, model string, 
 	if record == nil || record.identity != antigravityQuotaIdentityOf(auth) {
 		return false
 	}
+	accountIdentity := antigravityStrikeAccountIdentity(auth)
 	for stateKey, state := range record.strikes {
-		if state == nil || state.credentialVersion != auth.CredentialVersion || !state.holdUntil.After(now) {
+		if state == nil || state.accountIdentity != accountIdentity || !state.holdUntil.After(now) {
 			continue
 		}
 		if stateKey == key || (lookup != "" && modelStateLookupKey(auth, stateKey) == lookup) {

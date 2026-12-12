@@ -327,6 +327,51 @@ func TestAntigravityStrikeBreakerResetFeedAndExpiryClear(t *testing.T) {
 	}
 }
 
+func TestAntigravityStrikeBreakerSurvivesAccessTokenRefresh(t *testing.T) {
+	const id, model = "ag-strike-refresh", "claude-sonnet-4-6"
+	manager := newAGStrikeCreditsManager(t, model, id)
+	agStrikeSummary(t, manager, id)
+	inFlight := manager.nextExecutionSeq()
+	for range antigravityStrikeLimit {
+		agStrikeResult(manager, id, model, http.StatusTooManyRequests, agStrikeQuota, time.Second, nil)
+	}
+	before, _ := agStrikeState(manager, id, model)
+	base, _ := manager.GetByID(id)
+	updated := base.Clone()
+	updated.Metadata["access_token"] = "new-bearer"
+	refreshed, errRefresh := manager.UpdateRefreshedAuth(context.Background(), base, updated)
+	if errRefresh != nil || refreshed == nil || refreshed.CredentialVersion == base.CredentialVersion {
+		t.Fatalf("fixture: expected credential version to change: %v", errRefresh)
+	}
+	manager.revalidateAntigravityAuthQuota(context.Background(), id, agStrikeSettings())
+	state := agQuotaState(t, manager, id, model)
+	if !state.NextRetryAfter.Equal(before.holdUntil) {
+		t.Errorf("refresh or revalidation changed the trip deadline to %s, want %s", state.NextRetryAfter, before.holdUntil)
+	}
+	manager.mu.RLock()
+	vetoed := manager.antigravityStrikeBreakerActiveLocked(refreshed, model, before.holdUntil)
+	manager.mu.RUnlock()
+	if !vetoed {
+		t.Error("refresh erased the revalidation veto after the minimum hold")
+	}
+	if !manager.antigravityStrikeHoldActiveForModel(refreshed, model, time.Now()) {
+		t.Error("refresh erased the paid veto")
+	}
+
+	agStrikeResult(manager, id, model, http.StatusTooManyRequests, agStrikeRateLimit429, time.Minute,
+		func(r *Result) { r.ExecutionSeq = inFlight })
+	auth, _ := manager.GetByID(id)
+	ctx := manager.withAntigravityModelState(context.Background(), auth)
+	if CheckAntigravityDirectCreditsModel(ctx, auth, model, time.Now()) == nil ||
+		CheckAntigravityTargetModel(ctx, auth, model, time.Now(), true) == nil {
+		t.Error("refresh reopened paid credits during the hold")
+	}
+	candidates, _ := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), model, cliproxyexecutor.Options{})
+	if len(candidates) != 0 {
+		t.Errorf("refresh reopened paid candidate selection: %d candidates", len(candidates))
+	}
+}
+
 // A replaced credential (new project / credential version) starts a new series.
 func TestAntigravityStrikeBreakerIdentityChangeClears(t *testing.T) {
 	const a = "ag-strike-identity"
@@ -386,8 +431,7 @@ func TestAntigravityStrikeBreakerTrippedPairGetsNoCredits(t *testing.T) {
 	if state, _ := agStrikeState(manager, tripped, model); !state.breakerUntil.After(time.Now()) {
 		t.Fatal("fixture: breaker did not trip")
 	}
-	rateLimit := `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota).","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
-	agStrikeResult(manager, tripped, model, http.StatusTooManyRequests, rateLimit, 5*time.Minute, func(r *Result) { r.ExecutionSeq = inFlight })
+	agStrikeResult(manager, tripped, model, http.StatusTooManyRequests, agStrikeRateLimit429, 5*time.Minute, func(r *Result) { r.ExecutionSeq = inFlight })
 	agStrikeResult(manager, sibling, model, http.StatusServiceUnavailable, `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`, 5*time.Second, nil)
 
 	candidates, errCandidates := manager.findAllAntigravityCreditsCandidateAuths(context.Background(), model, cliproxyexecutor.Options{})
@@ -458,6 +502,8 @@ func newAGStrikeCreditsManager(t *testing.T, model string, ids ...string) *Manag
 	return manager
 }
 
+const agStrikeRateLimit429 = `{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Resource has been exhausted (e.g. check quota).","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED"}]}}`
+
 const agStrikeCapacity503 = `{"error":{"code":503,"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"MODEL_CAPACITY_EXHAUSTED"}]}}`
 
 // Review T2-R2-2: the paid veto lasts only as long as the trip's own quota hold. After it
@@ -510,7 +556,7 @@ func agStrikeTrip(manager *Manager, id, key string) {
 		record.strikes = make(map[string]*antigravityStrikeState)
 	}
 	now := time.Now()
-	record.strikes[key] = &antigravityStrikeState{credentialVersion: auth.CredentialVersion, lastStrikeAt: now,
+	record.strikes[key] = &antigravityStrikeState{accountIdentity: antigravityStrikeAccountIdentity(auth), lastStrikeAt: now,
 		breakerUntil: now.Add(antigravityStrikeWindow), holdUntil: now.Add(antigravityStrikeHold)}
 	manager.antigravityQuotaMu.Unlock()
 	manager.mu.RUnlock()
