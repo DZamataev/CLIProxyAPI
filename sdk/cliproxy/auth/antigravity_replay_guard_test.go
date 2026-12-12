@@ -367,7 +367,12 @@ func TestAntigravityReplayGuard_StoreExpiryAndHitLogging(t *testing.T) {
 	if _, firstHit, hit = guard.Check("k"); !hit || firstHit {
 		t.Fatalf("second Check firstHit = %v, hit = %v; want one log line per key per window", firstHit, hit)
 	}
-	clock.now = clock.now.Add(15 * time.Second)
+	// A concurrent refusal of the same request records again: still one log line per window.
+	guard.Record("k", time.Minute, &AntigravityReplayEvidence{retryAfter: &retry})
+	if _, firstHit, hit = guard.Check("k"); !hit || firstHit {
+		t.Fatalf("Check after a repeated Record firstHit = %v, hit = %v; want the hit log kept off", firstHit, hit)
+	}
+	clock.now = clock.now.Add(20 * time.Second)
 	if _, _, hit = guard.Check("k"); hit {
 		t.Fatal("key still guarded after its window expired")
 	}

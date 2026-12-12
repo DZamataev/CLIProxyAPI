@@ -314,7 +314,8 @@ func (g *AntigravityReplayGuard) Record(key string, configured time.Duration, ev
 	defer g.mu.Unlock()
 	now := g.now()
 	g.evictExpiredLocked(now)
-	if _, exists := g.entries[key]; !exists && len(g.entries) >= antigravityReplayGuardMaxEntries {
+	previous, exists := g.entries[key]
+	if !exists && len(g.entries) >= antigravityReplayGuardMaxEntries {
 		oldestKey := ""
 		var oldest time.Time
 		for k, entry := range g.entries {
@@ -324,7 +325,12 @@ func (g *AntigravityReplayGuard) Record(key string, configured time.Duration, ev
 		}
 		delete(g.entries, oldestKey)
 	}
-	g.entries[key] = &antigravityReplayEntry{expiresAt: now.Add(window)}
+	entry := &antigravityReplayEntry{expiresAt: now.Add(window)}
+	if exists {
+		// A concurrent refusal of the same request must not re-arm the hit log line.
+		entry.logged = previous.logged
+	}
+	g.entries[key] = entry
 }
 
 type antigravityReplayGuardError struct {

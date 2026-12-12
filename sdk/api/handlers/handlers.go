@@ -646,7 +646,7 @@ func (h *BaseAPIHandler) beginAntigravityReplayGuard(ctx context.Context, operat
 	guard := h.antigravityReplayGuard()
 	if remaining, firstHit, hit := guard.Check(key); hit {
 		if firstHit {
-			log.Infof("antigravity replay guard: identical %s request refused locally for %s (key %s)", operation, remaining.Round(time.Second), key[:12])
+			log.Infof("antigravity replay guard: identical %s request refused locally for %s", operation, remaining.Round(time.Second))
 		}
 		return nil, executionErrorMessage(coreauth.NewAntigravityReplayGuardError(remaining))
 	}
