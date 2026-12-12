@@ -1140,6 +1140,11 @@ func antigravity401RefreshErrorToReturn(err error) (error, bool) {
 	if cliproxyauth.IsRequestStopError(err) {
 		return err, true
 	}
+	// homelab: VALIDATION_REQUIRED is no request stop in the fork, but the challenge must
+	// still replace the 401 so the conductor holds the account.
+	if cliproxyauth.IsAntigravityValidationRequiredError(err) {
+		return err, true
+	}
 	code := antigravityStatusCodeFromError(err)
 	if code != http.StatusRequestTimeout && code != http.StatusTooManyRequests {
 		return nil, false
