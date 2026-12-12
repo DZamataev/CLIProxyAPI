@@ -1511,18 +1511,11 @@ func TestIssue8943_SignedCreditsFallbackExcludesPreBusinessTokenFailureAndUnsele
 				ResponseFormat:  sdktranslator.FormatAntigravity,
 				OriginalRequest: signedPayload,
 			})
-			if tc.failCreditsOnAuthA {
-				var sc interface{ StatusCode() int }
-				if !errors.As(errExec, &sc) || sc.StatusCode() != http.StatusTooManyRequests {
-					t.Fatalf("Execute() error = %v, want HTTP 429 after Account A credits exhaustion", errExec)
-				}
-			} else {
-				if errExec != nil {
-					t.Fatalf("Execute() error = %v, want credits fallback success on Account A", errExec)
-				}
-				if !strings.Contains(string(resp.Payload), "credits-ok-on-a") {
-					t.Fatalf("Execute() payload = %s, want credits-ok-on-a", string(resp.Payload))
-				}
+			// homelab: Account A's "Individual quota reached" never opens the paid credits lane
+			// (upstream retries A with credits), so both subcases end with A's 429.
+			var sc interface{ StatusCode() int }
+			if !errors.As(errExec, &sc) || sc.StatusCode() != http.StatusTooManyRequests || len(resp.Payload) != 0 {
+				t.Fatalf("Execute() = (%s, %v), want Account A's HTTP 429 without credits", string(resp.Payload), errExec)
 			}
 			// Exactly 1 OAuth refresh for Account B (during the ordinary failover loop):
 			// if Account B had been admitted into the credits candidate list, the unlimited
@@ -1535,8 +1528,8 @@ func TestIssue8943_SignedCreditsFallbackExcludesPreBusinessTokenFailureAndUnsele
 			if len(businessTokens) != 1 || businessTokens[0] != "Bearer tok-f4-a" {
 				t.Fatalf("businessTokens = %v, want [Bearer tok-f4-a] (B failed before business send, C was unselected)", businessTokens)
 			}
-			if len(creditsTokens) != 1 || creditsTokens[0] != "Bearer tok-f4-a" {
-				t.Fatalf("creditsTokens = %v, want [Bearer tok-f4-a] (neither B nor C may receive paid credits fallback)", creditsTokens)
+			if len(creditsTokens) != 0 {
+				t.Fatalf("creditsTokens = %v, want none (homelab: no paid credits for a quota exhaustion)", creditsTokens)
 			}
 		})
 	}

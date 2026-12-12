@@ -738,7 +738,7 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallbackCachedFinal5m(t *te
 	}{
 		{
 			name:       "switched-quota-final-3m-execute",
-			wantCredit: true,
+			wantCredit: false, // homelab: no paid credits for a quota exhaustion (upstream: true)
 			state: func(deadline time.Time) *cliproxyauth.ModelState {
 				return &cliproxyauth.ModelState{
 					Status:         cliproxyauth.StatusActive,
@@ -756,7 +756,7 @@ func TestAntigravityThinkingGroupsReviewClaudeCreditsFallbackCachedFinal5m(t *te
 		{
 			name:       "switched-quota-final-3m-stream",
 			stream:     true,
-			wantCredit: true,
+			wantCredit: false, // homelab: no paid credits for a quota exhaustion (upstream: true)
 			state: func(deadline time.Time) *cliproxyauth.ModelState {
 				return &cliproxyauth.ModelState{
 					Status:         cliproxyauth.StatusActive,
