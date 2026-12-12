@@ -2,7 +2,6 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -35,6 +35,7 @@ type fakeImportService struct {
 	onboardCalls int
 	onboardTier  string
 	gotRefresh   string
+	scope        string
 }
 
 func (f *fakeImportService) RefreshAccessToken(_ context.Context, refreshToken string) (*antigravity.TokenResponse, error) {
@@ -42,7 +43,7 @@ func (f *fakeImportService) RefreshAccessToken(_ context.Context, refreshToken s
 	if f.refreshErr != nil {
 		return nil, f.refreshErr
 	}
-	return &antigravity.TokenResponse{AccessToken: "ya29.access", ExpiresIn: 3599, TokenType: "Bearer"}, nil
+	return &antigravity.TokenResponse{AccessToken: "ya29.access", ExpiresIn: 3599, TokenType: "Bearer", Scope: f.scope}, nil
 }
 
 func (f *fakeImportService) FetchUserInfo(context.Context, string) (string, error) {
@@ -236,6 +237,41 @@ func TestAntigravityImportAddsAccount(t *testing.T) {
 	}
 	if env.svc.onboardCalls != 0 {
 		t.Fatal("onboardUser called for an account that already has a project")
+	}
+}
+
+// The imported record carries the scope and tier fields upstream's OAuth login writes.
+func TestAntigravityImportPersistsScopeAndTiers(t *testing.T) {
+	env := newImportTestEnv(t, importTestKey)
+	env.svc.scope = "openid https://www.googleapis.com/auth/cloud-platform " + antigravity.AICodeScope
+	if rec, resp := env.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	data := env.savedFile()
+	if got, _ := data["scope"].(string); got != env.svc.scope {
+		t.Fatalf("scope = %q, want %q", got, env.svc.scope)
+	}
+	if granted, ok := data["aicode_scope_granted"].(bool); !ok || !granted {
+		t.Fatalf("aicode_scope_granted = %v, want true", data["aicode_scope_granted"])
+	}
+	if got, _ := data["paid_tier"].(string); got != "g1-pro-tier" {
+		t.Fatalf("paid_tier = %q, want g1-pro-tier", got)
+	}
+	if got, _ := data["current_tier"].(string); got != "free-tier" {
+		t.Fatalf("current_tier = %q, want free-tier", got)
+	}
+
+	// Without a scope in the grant response nothing is guessed: no explicit false.
+	env2 := newImportTestEnv(t, importTestKey)
+	env2.svc.loadResp = map[string]any{"currentTier": map[string]any{"id": "free-tier"}, "paidTier": map[string]any{"id": "free-tier"}, "cloudaicompanionProject": "proj-1"}
+	if rec, resp := env2.post(map[string]any{"key": importTestKey, "refresh_token": importTestToken}); rec.Code != http.StatusOK {
+		t.Fatalf("status %d %+v", rec.Code, resp)
+	}
+	data = env2.savedFile()
+	for _, key := range []string{"scope", "aicode_scope_granted", "paid_tier"} {
+		if _, present := data[key]; present {
+			t.Fatalf("%s = %v, want absent (no scope reported, free-tier is no paid tier)", key, data[key])
+		}
 	}
 }
 

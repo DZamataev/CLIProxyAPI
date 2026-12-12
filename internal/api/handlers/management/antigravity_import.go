@@ -5,15 +5,15 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/antigravity"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -398,6 +398,18 @@ func (h *Handler) PostAntigravityImport(c *gin.Context) {
 	}
 	if resp.ProjectID != "" {
 		metadata["project_id"] = resp.ProjectID
+	}
+	// The fields upstream's OAuth login persists (sdk/auth BuildAntigravityAuthWithTier,
+	// BuildAntigravityLoginAuth): the refresh grant reports the granted scopes too.
+	if scope := strings.TrimSpace(token.Scope); scope != "" {
+		metadata["scope"] = scope
+		metadata["aicode_scope_granted"] = antigravity.HasAICodeScope(scope)
+	}
+	if resp.PaidTier != "" && !strings.EqualFold(resp.PaidTier, "free-tier") {
+		metadata["paid_tier"] = resp.PaidTier
+	}
+	if resp.CurrentTier != "" {
+		metadata["current_tier"] = resp.CurrentTier
 	}
 	fileName := antigravity.CredentialFileName(email)
 	record := &coreauth.Auth{ID: fileName, Provider: "antigravity", FileName: fileName, Label: email, Metadata: metadata}
