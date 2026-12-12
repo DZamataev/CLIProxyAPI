@@ -461,6 +461,7 @@ func TestAntigravityValidationHold_NoProjectRecheckedThroughLoadCodeAssist(t *te
 	agVRAge(t, manager, id, 31*time.Minute)
 	manager.antigravityQuotaMu.Lock()
 	manager.antigravityQuotaRecords[id].validationCheckedAt = time.Now().Add(-31 * time.Minute)
+	manager.antigravityQuotaRecords[id].lastFetchAt = time.Now().Add(-32 * time.Minute) // before the aged hold, outside the budget
 	manager.antigravityQuotaMu.Unlock()
 	manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
 	if calls := server.calls.Load(); calls != 2 {
@@ -468,5 +469,93 @@ func TestAntigravityValidationHold_NoProjectRecheckedThroughLoadCodeAssist(t *te
 	}
 	if _, held := antigravityValidationHoldOf(agVRAuth(t, manager, id), time.Now()); held {
 		t.Fatal("hold not lifted after loadCodeAssist answered")
+	}
+}
+
+// newAGVRNoProjectManager is a validation-hold manager whose test server answers every call
+// with handler, and one held auth without project_id whose recheck is due.
+func newAGVRNoProjectManager(t *testing.T, id string, handler http.HandlerFunc) (*Manager, *atomic.Int64) {
+	t.Helper()
+	var calls atomic.Int64
+	manager, _ := newAGQuotaTestManager(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		handler(w, r)
+	})
+	previousURL := antigravityLoadCodeAssistURL
+	antigravityLoadCodeAssistURL = strings.TrimSuffix(antigravityQuotaSummaryURL, ":retrieveUserQuotaSummary") + ":loadCodeAssist"
+	t.Cleanup(func() { antigravityLoadCodeAssistURL = previousURL })
+	agVRRegister(t, manager, id)
+	manager.mu.Lock()
+	delete(manager.auths[id].Metadata, "project_id")
+	manager.mu.Unlock()
+	agVRFail(manager, id, agVRModel, agVRBody)
+	agVRAge(t, manager, id, 31*time.Minute)
+	return manager, &calls
+}
+
+// Review T1-R2-1: an auth removed between the worker's list of holds and the check is
+// skipped (no lookup of a missing auth, no call).
+func TestAntigravityValidationHold_NoProjectAuthRemovedBeforeCheck(t *testing.T) {
+	const id = "ag-vr-np-removed"
+	manager, calls := newAGVRNoProjectManager(t, id, agQuotaSummaryHandler(`{}`))
+	holds := manager.antigravityValidationHolds(time.Now())
+	if len(holds) != 1 {
+		t.Fatalf("holds = %v", holds)
+	}
+	manager.Remove(context.Background(), id)
+	manager.checkAntigravityValidationHold(context.Background(), holds[0], antigravityQuotaReserveSettings{})
+	if calls.Load() != 0 {
+		t.Fatalf("calls = %d for a removed auth", calls.Load())
+	}
+}
+
+// Review T1-R2-2: only a fully read 2xx JSON object without an in-band error lifts the
+// hold. An in-band VALIDATION_REQUIRED renews it; a truncated or unreadable answer keeps it.
+func TestAntigravityValidationHold_NoProjectProbeReadsAnswerLikeDiscovery(t *testing.T) {
+	inBand := strings.Replace(agVRBody, `{"error":`, `{"response":{"error":`, 1) + "}"
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		renewed bool
+	}{
+		{"in_band_validation_required", agQuotaSummaryHandler(inBand), true},
+		{"top_level_in_band_validation_required", agQuotaSummaryHandler(agVRBody), true},
+		{"truncated_json", agQuotaSummaryHandler(`{"currentTier":{"id":"free`), false},
+		{"read_failure", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Length", "4096")
+			_, _ = io.WriteString(w, `{"currentTier":`)
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "ag-vr-np-" + tc.name
+			manager, calls := newAGVRNoProjectManager(t, id, tc.handler)
+			before := agVRDeadline(t, manager, id)
+			manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
+			if calls.Load() != 1 {
+				t.Fatalf("calls = %d, want 1", calls.Load())
+			}
+			after := agVRDeadline(t, manager, id) // fails when the hold was lifted
+			if renewed := after.After(before.Add(time.Minute)); renewed != tc.renewed {
+				t.Fatalf("deadline %v → %v, renewed = %v, want %v", before, after, renewed, tc.renewed)
+			}
+		})
+	}
+}
+
+// The probe takes the shared per-account slot: within the fetch budget no summary call
+// follows, even once the auth has a project.
+func TestAntigravityValidationHold_NoProjectProbeCountsInBudget(t *testing.T) {
+	const id = "ag-vr-np-budget"
+	manager, calls := newAGVRNoProjectManager(t, id, agQuotaSummaryHandler(agVRBody))
+	manager.runAntigravityValidationHoldPass(context.Background(), antigravityQuotaReserveSettings{})
+	if calls.Load() != 1 {
+		t.Fatalf("probe calls = %d, want 1", calls.Load())
+	}
+	manager.mu.Lock()
+	manager.auths[id].Metadata["project_id"] = "p1"
+	manager.mu.Unlock()
+	if snapshot := manager.antigravityQuotaSnapshotFor(context.Background(), id, 0, antigravityQuotaReserveSettings{}, "test"); snapshot != nil || calls.Load() != 1 {
+		t.Fatalf("summary within the budget: snapshot=%v calls=%d, want none", snapshot != nil, calls.Load())
 	}
 }

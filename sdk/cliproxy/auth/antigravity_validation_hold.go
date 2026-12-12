@@ -199,14 +199,7 @@ func (m *Manager) checkAntigravityValidationHold(ctx context.Context, hold antig
 			record.validationCheckedAt = time.Now()
 		}
 		m.antigravityQuotaMu.Unlock()
-		if m.antigravityAuthProjectID(hold.authID) == "" {
-			checkedAt := time.Now()
-			switch m.probeAntigravityHoldWithoutProject(ctx, hold.authID) {
-			case antigravityQuotaFetchOK:
-				m.liftAntigravityValidationHold(ctx, hold.authID, checkedAt)
-			case antigravityQuotaFetchValidationRequired:
-				m.renewAntigravityValidationHold(ctx, hold.authID, checkedAt)
-			}
+		if m.recheckAntigravityHoldWithoutProject(ctx, hold.authID) {
 			return
 		}
 		m.antigravityQuotaSnapshotFor(ctx, hold.authID, 0, settings, "validation")
@@ -216,23 +209,24 @@ func (m *Manager) checkAntigravityValidationHold(ctx context.Context, hold antig
 	}
 	switch outcome {
 	case antigravityQuotaFetchOK:
-		m.liftAntigravityValidationHold(ctx, hold.authID, lastFetch)
+		m.liftAntigravityValidationHold(ctx, hold.authID, lastFetch, nil)
 	case antigravityQuotaFetchValidationRequired:
-		m.renewAntigravityValidationHold(ctx, hold.authID, lastFetch)
+		m.renewAntigravityValidationHold(ctx, hold.authID, lastFetch, nil)
 	}
 }
 
 // liftAntigravityValidationHold clears the validation hold of authID after a summary
 // requested at checkedAt answered, unless the hold was placed or renewed after that.
 // Other cooldowns (quota, other models) stay as they are.
-func (m *Manager) liftAntigravityValidationHold(ctx context.Context, authID string, checkedAt time.Time) {
+func (m *Manager) liftAntigravityValidationHold(ctx context.Context, authID string, checkedAt time.Time, expected *antigravityQuotaIdentity) {
 	now := time.Now()
 	releaseMutation := m.lockAuthMutation(authID)
 	defer releaseMutation()
 	m.mu.Lock()
 	auth := m.auths[authID]
 	deadline, held := antigravityValidationHoldOf(auth, now)
-	if !held || !checkedAt.After(deadline.Add(-antigravityValidationHoldTTL)) {
+	if !held || !checkedAt.After(deadline.Add(-antigravityValidationHoldTTL)) ||
+		(expected != nil && antigravityQuotaIdentityOf(auth) != *expected) {
 		m.mu.Unlock()
 		return
 	}
@@ -289,7 +283,7 @@ func (m *Manager) liftAntigravityValidationHold(ctx context.Context, authID stri
 // renewAntigravityValidationHold moves the deadline of an active validation hold of authID
 // to checkedAt + TTL after a summary requested at checkedAt was refused with
 // VALIDATION_REQUIRED, so an unverified account never comes back on its own.
-func (m *Manager) renewAntigravityValidationHold(ctx context.Context, authID string, checkedAt time.Time) {
+func (m *Manager) renewAntigravityValidationHold(ctx context.Context, authID string, checkedAt time.Time, expected *antigravityQuotaIdentity) {
 	now := time.Now()
 	until := checkedAt.Add(antigravityValidationHoldTTL)
 	releaseMutation := m.lockAuthMutation(authID)
@@ -297,7 +291,7 @@ func (m *Manager) renewAntigravityValidationHold(ctx context.Context, authID str
 	m.mu.Lock()
 	auth := m.auths[authID]
 	deadline, held := antigravityValidationHoldOf(auth, now)
-	if !held || !until.After(deadline) {
+	if !held || !until.After(deadline) || (expected != nil && antigravityQuotaIdentityOf(auth) != *expected) {
 		m.mu.Unlock()
 		return
 	}
@@ -356,58 +350,120 @@ func (m *Manager) runAntigravityValidationHoldPass(ctx context.Context, settings
 // uses too (internal/auth/antigravity doLoadCodeAssist).
 var antigravityLoadCodeAssistURL = antigravity.DailyAPIEndpoint + "/" + antigravity.APIVersion + ":loadCodeAssist"
 
-func (m *Manager) antigravityAuthProjectID(authID string) string {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	return antigravityQuotaIdentityOf(m.auths[authID]).projectID
+// recheckAntigravityHoldWithoutProject checks a held auth that has no project_id with
+// loadCodeAssist and reports whether it handled the auth (false: it has a project, the
+// summary path applies). It works like the summary fetch: one live lookup (a removed auth
+// is skipped), the shared per-auth slot and budget (a concurrent fetch or a recent call of
+// any caller skips the check), a token close to expiry refreshed first (only that is time
+// bounded), and the outcome committed only for the identity the call was made for.
+func (m *Manager) recheckAntigravityHoldWithoutProject(ctx context.Context, authID string) bool {
+	refreshed := false
+	for {
+		now := time.Now()
+		m.mu.RLock()
+		auth := m.auths[authID]
+		if auth == nil {
+			m.mu.RUnlock()
+			return true
+		}
+		identity := antigravityQuotaIdentityOf(auth)
+		if identity.projectID != "" {
+			m.mu.RUnlock()
+			return false
+		}
+		m.antigravityQuotaMu.Lock()
+		record := m.antigravityQuotaRecordLocked(auth)
+		if record.inFlight != nil || (!record.lastFetchAt.IsZero() && now.Sub(record.lastFetchAt) < antigravityQuotaFetchBudget) {
+			m.antigravityQuotaMu.Unlock()
+			m.mu.RUnlock()
+			return true
+		}
+		if exp, okExp := auth.AccessTokenExpirationTime(); !refreshed && (!okExp || exp.Before(now.Add(antigravityQuotaTokenMargin))) {
+			m.antigravityQuotaMu.Unlock()
+			m.mu.RUnlock()
+			refreshCtx, cancel := context.WithTimeout(ctx, antigravityQuotaRevalidateAuthTimeout)
+			_, errRefresh := m.refreshAuthForRequest(refreshCtx, authID, "")
+			cancel()
+			if errRefresh != nil {
+				log.Warnf("antigravity validation hold: %s: token refresh failed, still held: %s", formatAuthIdentity(auth, "antigravity"), antigravityQuotaErrorCategory(errRefresh))
+				return true
+			}
+			refreshed = true
+			continue
+		}
+		done := make(chan struct{})
+		record.inFlight = done
+		record.lastFetchAt = now
+		snapshot := auth.Clone()
+		m.antigravityQuotaMu.Unlock()
+		m.mu.RUnlock()
+
+		outcome := m.probeAntigravityLoadCodeAssist(ctx, snapshot)
+
+		m.mu.RLock()
+		if live := m.auths[authID]; live == nil || antigravityQuotaIdentityOf(live) != identity {
+			outcome = antigravityQuotaFetchFailed
+		}
+		m.antigravityQuotaMu.Lock()
+		record.inFlight = nil
+		record.lastFetchOutcome = outcome
+		close(done)
+		m.antigravityQuotaMu.Unlock()
+		m.mu.RUnlock()
+		switch outcome {
+		case antigravityQuotaFetchOK:
+			m.liftAntigravityValidationHold(ctx, authID, now, &identity)
+		case antigravityQuotaFetchValidationRequired:
+			m.renewAntigravityValidationHold(ctx, authID, now, &identity)
+		}
+		return true
+	}
 }
 
-// probeAntigravityHoldWithoutProject asks loadCodeAssist for a held auth that has no
-// project_id, through the Antigravity executor (token, proxy, User-Agent), refreshing an
-// access token close to expiry first. Its cadence is the hold recheck of the caller. The
-// response body is never logged or kept.
-func (m *Manager) probeAntigravityHoldWithoutProject(ctx context.Context, authID string) antigravityQuotaFetchOutcome {
-	authCtx, cancel := context.WithTimeout(ctx, antigravityQuotaRevalidateAuthTimeout)
-	defer cancel()
-	auth, ok := m.GetByID(authID)
-	if !ok || auth == nil {
-		return antigravityQuotaFetchNone
-	}
+// probeAntigravityLoadCodeAssist asks loadCodeAssist through the Antigravity executor
+// (token, proxy, User-Agent) and reads the answer the way upstream's project discovery
+// does (internal/auth/antigravity doLoadCodeAssist): only a fully read 2xx JSON object
+// without an in-band RPC error is an answer; an in-band error takes its mapped status. The
+// body is never logged or kept.
+func (m *Manager) probeAntigravityLoadCodeAssist(ctx context.Context, auth *Auth) antigravityQuotaFetchOutcome {
 	identity := formatAuthIdentity(auth, "antigravity")
-	if exp, okExp := auth.AccessTokenExpirationTime(); !okExp || exp.Before(time.Now().Add(antigravityQuotaTokenMargin)) {
-		refreshed, errRefresh := m.refreshAuthForRequest(authCtx, authID, "")
-		if errRefresh != nil || refreshed == nil {
-			log.Warnf("antigravity validation hold: %s: token refresh failed, still held: %s", identity, antigravityQuotaErrorCategory(errRefresh))
-			return antigravityQuotaFetchFailed
-		}
-		auth = refreshed
-	}
 	body := ojson.NewDocString("{}")
 	_ = body.Set("metadata.ideType", "ANTIGRAVITY")
 	_ = body.Set("mode", antigravity.LoadCodeAssistModeFullEligibilityCheck)
 	if rt := m.roundTripperFor(auth); rt != nil {
-		authCtx = context.WithValue(authCtx, roundTripperContextKey{}, rt)
-		authCtx = context.WithValue(authCtx, "cliproxy.roundtripper", rt)
+		ctx = context.WithValue(ctx, roundTripperContextKey{}, rt)
+		ctx = context.WithValue(ctx, "cliproxy.roundtripper", rt)
 	}
-	req, errReq := http.NewRequestWithContext(authCtx, http.MethodPost, antigravityLoadCodeAssistURL, strings.NewReader(body.String()))
+	req, errReq := http.NewRequestWithContext(ctx, http.MethodPost, antigravityLoadCodeAssistURL, strings.NewReader(body.String()))
 	if errReq != nil {
 		return antigravityQuotaFetchFailed
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, errDo := m.HttpRequest(authCtx, auth, req)
+	resp, errDo := m.HttpRequest(ctx, auth, req)
 	if errDo != nil {
 		log.Debugf("antigravity validation hold: %s: loadCodeAssist failed, still held: %s", identity, antigravityQuotaErrorCategory(errDo))
 		return antigravityQuotaFetchFailed
 	}
 	defer func() { _ = resp.Body.Close() }()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, antigravityQuotaSummaryMaxBytes))
-	switch {
-	case resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices:
-		return antigravityQuotaFetchOK
-	case resp.StatusCode == http.StatusForbidden && isAntigravityValidationRequiredError(&Error{HTTPStatus: resp.StatusCode, Message: string(data)}):
-		return antigravityQuotaFetchValidationRequired
-	default:
-		log.Debugf("antigravity validation hold: %s: loadCodeAssist answered HTTP %d, still held", identity, resp.StatusCode)
+	data, errRead := io.ReadAll(io.LimitReader(resp.Body, antigravityQuotaSummaryMaxBytes+1))
+	if errRead != nil || len(data) > antigravityQuotaSummaryMaxBytes {
+		log.Debugf("antigravity validation hold: %s: loadCodeAssist answer unreadable, still held", identity)
 		return antigravityQuotaFetchFailed
 	}
+	status := resp.StatusCode
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		if rpcErr, hasErr := antigravity.ParseGoogleInBandRPCError(data); hasErr {
+			status = antigravity.MapGoogleRPCErrorToHTTPCode(rpcErr.Code, rpcErr.Status, rpcErr.IsScopeInsufficient)
+		} else if !ojson.ValidBytes(data) || !ojson.ParseBytes(data).IsObject() {
+			log.Debugf("antigravity validation hold: %s: loadCodeAssist answer is no JSON object, still held", identity)
+			return antigravityQuotaFetchFailed
+		} else {
+			return antigravityQuotaFetchOK
+		}
+	}
+	if status == http.StatusForbidden && isAntigravityValidationRequiredError(&Error{HTTPStatus: status, Message: string(data)}) {
+		return antigravityQuotaFetchValidationRequired
+	}
+	log.Debugf("antigravity validation hold: %s: loadCodeAssist answered HTTP %d, still held", identity, status)
+	return antigravityQuotaFetchFailed
 }
